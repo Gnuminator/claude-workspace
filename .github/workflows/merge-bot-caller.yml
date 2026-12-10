@@ -3,14 +3,15 @@
 # `protected-paths` below by hand. Everything else is merged by the bot after an independent review pass.
 name: Merge bot
 on:
-  pull_request_target:
-    types: [labeled, unlabeled, ready_for_review]
   issue_comment:
     types: [created]
   workflow_run:
     workflows: [Self check]
     types: [completed]
   workflow_dispatch:
+  # Backstop, every third hour (decision 0008: no pull_request or pull_request_target trigger, so a label alone does not wake the bot).
+  schedule:
+    - cron: '17 */3 * * *'
 permissions:
   issues: write
   contents: write
@@ -21,8 +22,7 @@ jobs:
   merge:
     # Skipped runs cost no Actions minutes, so only wake up for events that can change the answer.
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request_target' && (github.event.action == 'ready_for_review' || contains(fromJSON('["ready-to-merge","hold","needs-owner","major-release"]'), github.event.label.name))) ||
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, 'Review by ')) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success')
     uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@7d80eb8b58e8b100a3bf68501e56649a69ac5c79  # claude-workspace initial public commit (fresh history, 2026-12-10); bump deliberately, in its own PR

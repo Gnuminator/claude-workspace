@@ -5,8 +5,6 @@
 # Setup steps for the owner: docs/adopting.md, section 5.
 name: Merge bot
 on:
-  pull_request_target:
-    types: [labeled, unlabeled, ready_for_review]
   issue_comment:
     types: [created]
   workflow_run:
@@ -26,15 +24,16 @@ permissions:
 jobs:
   merge:
     # Skipped runs cost no Actions minutes, so only wake up for events that can change the answer (M365 decision 0018):
-    # the label added, a block label taken off, a pass on a PR that already has the label (a first pass is followed
-    # by the label, which wakes the bot), a draft marked ready, a manual run and the schedule.
-    # This version assumes the reviewer posts the pass first and then adds the label.
+    # a pass comment on a PR that already has the label, a green CI run (on a PR, or on main to lift a freeze), a manual
+    # run and the schedule. There is deliberately NO pull_request or pull_request_target trigger (decision 0008):
+    # GitHub restricts pull_request_target on public repos, and pull_request would run the PR's own copy of this file,
+    # so a PR could rewrite its own protected-paths. Every trigger below runs the default branch copy.
+    # So the order is: add the label ready-to-merge first, then post the pass comment (the comment wakes the bot).
+    # If the order is reversed, a green CI run or the schedule (at most 3 hours) picks it up.
     if: >-
       github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
-      (github.event_name == 'pull_request_target' && (github.event.action == 'ready_for_review' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'ready-to-merge') ||
-        (github.event.action == 'unlabeled' && contains(fromJSON('["hold","needs-owner","major-release"]'), github.event.label.name)))) ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, 'Review by ') && contains(github.event.comment.body, ': pass at ') && contains(github.event.issue.labels.*.name, 'ready-to-merge')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
     uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@<full-sha>  # claude-workspace <date>; bump deliberately, in its own PR
     # Optional inputs: block-labels, protected-paths, merge-method, ignore-checks, post-merge-workflow, dry-run,
