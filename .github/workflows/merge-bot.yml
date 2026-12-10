@@ -48,6 +48,10 @@ on:
         description: One per line. A PR that deletes, or renames away, any file under one of these is never merged by the bot. Adding or editing files there is not blocked by this input. A trailing slash means a whole folder; a line without one names one file. Empty to skip (decision M365 0026)
         type: string
         default: ''
+      pin-dir:
+        description: Folder of source pin files, with a trailing slash. Empty to skip. A PR that changes a file there is merged by the bot only when it passes the pin rule in this file (decision 0009), and otherwise needs the owner. Do not also list this folder in protected-paths, or the rule never runs
+        type: string
+        default: ''
       merge-method:
         description: merge, squash or rebase
         type: string
@@ -103,6 +107,7 @@ jobs:
           MB_BLOCK_LABELS: ${{ inputs.block-labels }}
           MB_PROTECTED_PATHS: ${{ inputs.protected-paths }}
           MB_PROTECTED_DELETE_PATHS: ${{ inputs.protected-delete-paths }}
+          MB_PIN_DIR: ${{ inputs.pin-dir }}
           MB_MERGE_METHOD: ${{ inputs.merge-method }}
           MB_IGNORE_CHECKS: ${{ inputs.ignore-checks }}
           MB_POST_WORKFLOW: ${{ inputs.post-merge-workflow }}
@@ -133,10 +138,89 @@ jobs:
             const NOT_YET = /^Review by (.+?): not yet at ([0-9a-f]{40})\. Findings: .+$/;
             // A reviewer name must carry a full session id (real ones are "session_" plus 20 or more letters and digits).
             const FULL_SESSION_ID = /(?<![0-9a-z])session_[0-9a-z]{20,}/g;
+            // Decision 0009: a thread session cannot reliably see an id of its own that differs from the author's, so a
+            // reviewer may instead sign with a token it makes up itself: "rv_" plus 20 or more lowercase hex digits
+            // (for example `rv_$(openssl rand -hex 12)`). Either kind must not appear anywhere in the PR text or commits.
+            const REVIEWER_ID = /(?<![0-9a-z])(?:session_[0-9a-z]{20,}|rv_[0-9a-f]{20,})/g;
             const OK_CONCLUSIONS = ['success', 'skipped', 'neutral'];
             const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
             const clean = (s) => String(s).replace(/[`\r\n]/g, ' ').trim();
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+            const pinDir = (process.env.MB_PIN_DIR || '').trim();
+
+            // BEGIN pin-rule
+            // Decision 0009. A change under the pin folder needs the owner unless it only ADDS paths to the pathScope
+            // of a pin that already exists, or adds or edits a live-capture pin (a list of Learn pages kept in one
+            // private file, no repo and no commit). Everything else is refused: a new repo pin, a changed repo,
+            // branch, commit, licence or any other field, a deleted, renamed or odd-named pin, removed paths, bad JSON.
+            // Pure function: returns null when the change is allowed, or a short reason. It fails closed: anything
+            // it does not understand is a reason.
+            const PIN_PATH = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/;
+            const PIN_LIVE_KEYS = ['schema', 'type', 'id', 'pinKind', 'pages', 'fetchedAt', 'sha256', 'storage', 'status', 'pathScope', 'licence', 'licenceCheck', 'attribution', 'notes', 'created'];
+            const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+            const canon = (v) => (Array.isArray(v) ? '[' + v.map(canon).join(',') + ']' : isObj(v) ? '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}' : JSON.stringify(v));
+            const goodPath = (p) => typeof p === 'string' && p.length <= 300 && PIN_PATH.test(p) && !p.split('/').some((s) => s === '.' || s === '..');
+            function parseObj(text) {
+              if (typeof text !== 'string') return null;
+              try {
+                const v = JSON.parse(text);
+                return isObj(v) ? v : null;
+              } catch (e) {
+                return null;
+              }
+            }
+            function livePinProblem(h) {
+              const extra = Object.keys(h).find((k) => !PIN_LIVE_KEYS.includes(k));
+              if (extra) return `a live-capture pin may not carry the field "${extra}"`;
+              if (h.schema !== 'source-pin/1' || h.type !== 'source-pin' || h.pinKind !== 'live-capture') return 'not a live-capture pin';
+              if (h.licence !== 'not-yet-known' || h.licenceCheck !== 'assumption') return 'a live-capture pin must keep licence not-yet-known and licenceCheck assumption';
+              if (!isObj(h.attribution) || h.attribution.sourceUrl !== 'https://learn.microsoft.com/') return 'a live-capture pin must keep attribution.sourceUrl at https://learn.microsoft.com/';
+              if (typeof h.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(h.sha256)) return 'sha256 is not 64 hex characters';
+              if (typeof h.storage !== 'string' || typeof h.fetchedAt !== 'string') return 'storage or fetchedAt is missing';
+              if (!Array.isArray(h.pathScope) || h.pathScope.length !== 1 || !goodPath(h.pathScope[0]) || h.pathScope[0].includes('/')) return 'pathScope must be exactly one plain file name';
+              if (!Array.isArray(h.pages) || h.pages.length === 0) return 'pages is missing or empty';
+              for (const pg of h.pages) {
+                if (!isObj(pg) || Object.keys(pg).some((k) => !['url', 'msDate', 'publisher'].includes(k))) return 'a page entry has an unknown field';
+                if (typeof pg.url !== 'string' || !/^https:\/\/learn\.microsoft\.com\/[A-Za-z0-9\/._~%-]*$/.test(pg.url) || pg.url.split('/').some((s) => s === '..' || s === '.')) return `page address \`${clean(String(pg.url).slice(0, 120))}\` is not a plain https://learn.microsoft.com/ address`;
+                if (pg.publisher !== undefined && pg.publisher !== 'microsoft-learn') return 'a page publisher other than microsoft-learn needs the owner';
+              }
+              return null;
+            }
+            function pinProblem(dir, file, baseText, headText) {
+              const name = file.filename;
+              if (file.previous_filename && file.previous_filename !== name) return 'a pin is renamed';
+              if (file.status === 'removed') return 'a pin is deleted';
+              if (file.status !== 'added' && file.status !== 'modified') return `a pin has the unsupported change kind "${clean(file.status)}"`;
+              if (!name.startsWith(dir) || !/^[A-Za-z0-9][A-Za-z0-9._-]*\.json$/.test(name.slice(dir.length))) return 'the file name is not a plain pin file name directly in the pin folder';
+              const head = parseObj(headText);
+              if (!head) return 'the new pin file is not a JSON object (or could not be read)';
+              if (head.id !== name.slice(dir.length, -'.json'.length)) return 'the pin id does not match its file name';
+              if (file.status === 'added') {
+                if (baseText !== null) return 'a pin that already exists is shown as new';
+                if (head.pinKind !== 'live-capture') return 'a new repo pin (new repo, mirror or commit) needs the owner';
+                const live = livePinProblem(head);
+                return live ? `new live-capture pin: ${live}` : null;
+              }
+              const base = parseObj(baseText);
+              if (!base) return 'the old pin file is not a JSON object (or could not be read)';
+              if (base.id !== head.id || base.pinKind !== head.pinKind) return 'the pin id or kind changed';
+              if (head.pinKind === 'live-capture') {
+                const live = livePinProblem(head);
+                return live ? `live-capture pin: ${live}` : null;
+              }
+              const rest = (o) => canon(Object.fromEntries(Object.entries(o).filter(([k]) => k !== 'pathScope')));
+              if (rest(base) !== rest(head)) return 'a field other than pathScope changed (repo, branch, commit, licence and every other field need the owner)';
+              const was = base.pathScope;
+              const now = head.pathScope;
+              if (!Array.isArray(was) || !Array.isArray(now) || was.length === 0) return 'pathScope is missing or not a list';
+              if (new Set(was).size !== was.length || new Set(now).size !== now.length) return 'pathScope has a repeated entry';
+              if (!was.every((p) => now.includes(p))) return 'a path was removed or changed in pathScope';
+              const added = now.filter((p) => !was.includes(p));
+              const bad = added.find((p) => !goodPath(p));
+              if (bad !== undefined) return `the added path \`${clean(String(bad).slice(0, 120))}\` is not a plain relative path`;
+              return null;
+            }
+            // END pin-rule
 
             const repoInfo = await github.rest.repos.get({ owner, repo });
             const defaultBranch = repoInfo.data.default_branch;
@@ -151,7 +235,7 @@ jobs:
               // Session ids of whoever wrote the PR, read from the PR text and commit messages.
               const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n, per_page: 100 });
               const text = [pr.body || '', ...commits.map((c) => c.commit.message)].join('\n');
-              const authorIds = [...new Set(text.match(/(session|cmsg)_[0-9A-Za-z]+/g) || [])].map((x) => x.toLowerCase());
+              const authorIds = [...new Set(text.match(/(session|cmsg|rv)_[0-9A-Za-z]+/g) || [])].map((x) => x.toLowerCase());
               // A PR that names no author session at all cannot be checked for independence, so it fails closed.
               // A stray word like "session_id" does not count: it must be a full session id.
               const noAuthorSession = !authorIds.some((id) => new RegExp(`^${FULL_SESSION_ID.source}$`).test(id));
@@ -167,7 +251,7 @@ jobs:
                   if (pass && pass[2] === pr.head.sha) {
                     const name = pass[1];
                     const lower = name.toLowerCase();
-                    const reviewerIds = lower.match(FULL_SESSION_ID) || [];
+                    const reviewerIds = lower.match(REVIEWER_ID) || [];
                     // Same session if the ids are equal, or one is a cut-down copy of the other.
                     const sameAsAuthor = authorIds.some((id) => lower.includes(id) || reviewerIds.some((r) => r.startsWith(id) || id.startsWith(r)));
                     if (sameAsAuthor) selfSeen = name;
@@ -290,6 +374,30 @@ jobs:
                 if (hit) stop.push(`It changes \`${clean(hit)}\`, which is an ask-first path (\`${p}\`). The owner merges this one by hand.`);
               }
 
+              // Pin folder (decision 0009): the owner merges every change there except the narrow ones pinProblem allows.
+              // The old text is read from the default branch tip, which is what the merge builds on: if the PR touched a
+              // file that changed there too, the overlap check below stops it anyway. A read error is never "allowed".
+              if (pinDir) {
+                const readAt = async (path, ref) => {
+                  try {
+                    const r = await github.rest.repos.getContent({ owner, repo, path, ref });
+                    if (Array.isArray(r.data) || r.data.type !== 'file' || r.data.encoding !== 'base64') return undefined;
+                    return Buffer.from(r.data.content, 'base64').toString('utf8');
+                  } catch (e) {
+                    return e && e.status === 404 ? null : undefined;
+                  }
+                };
+                const lowDir = pinDir.toLowerCase();
+                for (const f of files) {
+                  const touched = [f.filename, f.previous_filename].filter(Boolean);
+                  if (!touched.some((x) => x.toLowerCase().startsWith(lowDir))) continue;
+                  const baseText = f.status === 'added' || f.status === 'modified' ? await readAt(f.filename, defaultBranch) : null;
+                  const headText = f.status === 'removed' ? null : await readAt(f.filename, sha);
+                  const why = pinProblem(pinDir, f, baseText, headText);
+                  if (why) stop.push(`It changes the pin file \`${clean(f.filename)}\` and ${why}. Only added paths on an existing pin and live-capture pins go through the bot, the owner merges this one by hand.`);
+                }
+              }
+
               // Removing a file (or renaming it away) under a delete-protected path is the owner's call. Adding and editing is not blocked here.
               const goneNames = files.flatMap((f) => (f.status === 'removed' ? [f.filename] : f.status === 'renamed' && f.previous_filename ? [f.previous_filename] : []));
               for (const p of protectedDeletePaths) {
@@ -334,7 +442,7 @@ jobs:
               } else if (selfSeen) {
                 stop.push(`The only passing review at \`${sha}\` is by \`${clean(selfSeen)}\`, a name that matches the session that wrote this PR. A different session must review.`);
               } else if (badName) {
-                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no full session id (\`session_\` plus at least 20 letters and digits). The reviewer must put its own full session id in the name.`);
+                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no full reviewer id (\`session_\` plus at least 20 letters and digits, or \`rv_\` plus at least 20 hex digits that the reviewer made up). The reviewer must put such an id in the name.`);
               } else {
                 wait.push(`No \`Review by <name>: pass at ${sha}. Findings: none open.\` comment yet. A review of an older commit does not count.`);
               }
