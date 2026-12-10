@@ -27,6 +27,8 @@ jobs:
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success')
     uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@7d80eb8b58e8b100a3bf68501e56649a69ac5c79  # claude-workspace initial public commit (fresh history, 2026-12-10); bump deliberately, in its own PR
     with:
+      # The repo allows squash merges only, so the bot must squash.
+      merge-method: squash
       post-merge-workflow: self-check.yml
       protected-paths: |
         .github/workflows/
