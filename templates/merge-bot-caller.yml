@@ -36,7 +36,7 @@ jobs:
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
     uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@<full-sha>  # claude-workspace <date>; bump deliberately, in its own PR
-    # Optional inputs: block-labels, protected-paths, merge-method, ignore-checks, post-merge-workflow, dry-run,
+    # Optional inputs: block-labels, protected-paths, merge-method, ignore-checks, informational-checks (exact check names that may be red, decision 0010), post-merge-workflow, dry-run,
     # allow-behind-without-overlap, freeze-when-main-red, freeze-bypass-label (see M365 decision 0017).
     # Both new switches are off by default. To use them, set `allow-behind-without-overlap: true` and
     # `freeze-when-main-red: true` here. The workflow_run line in `if:` above already wakes the bot on a green push

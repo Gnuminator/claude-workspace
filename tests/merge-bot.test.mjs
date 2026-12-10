@@ -341,6 +341,77 @@ test('the bot does not wait for its own check run', async () => {
   assert.equal(s.merged.length, 1);
 });
 
+const PREFLIGHT_OK = { id: 1, name: 'preflight / preflight', status: 'completed', conclusion: 'success' };
+
+test('a red informational check does not stop the merge', async () => {
+  const s = await exec(scenario({
+    checks: [PREFLIGHT_OK, { id: 2, name: 'live-check', status: 'completed', conclusion: 'failure' }],
+    env: { MB_INFORMATIONAL_CHECKS: 'live-check' },
+  }));
+  assert.equal(s.merged.length, 1);
+});
+
+test('the same red check blocks when it is not listed as informational', async () => {
+  const s = await exec(scenario({
+    checks: [PREFLIGHT_OK, { id: 2, name: 'live-check', status: 'completed', conclusion: 'failure' }],
+  }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /live-check` ended as failure/);
+});
+
+test('an informational check that is still running does not hold the merge', async () => {
+  const s = await exec(scenario({
+    checks: [PREFLIGHT_OK, { id: 2, name: 'live-check', status: 'in_progress', conclusion: null }],
+    env: { MB_INFORMATIONAL_CHECKS: 'Live-Check' },
+  }));
+  assert.equal(s.merged.length, 1);
+});
+
+test('a failing preflight still blocks when live-check is informational', async () => {
+  const s = await exec(scenario({
+    checks: [{ id: 1, name: 'preflight / preflight', status: 'completed', conclusion: 'failure' }, { id: 2, name: 'live-check', status: 'completed', conclusion: 'success' }],
+    env: { MB_INFORMATIONAL_CHECKS: 'live-check' },
+  }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /preflight \/ preflight` ended as failure/);
+});
+
+test('informational matching is exact: a longer name containing the entry still counts', async () => {
+  const s = await exec(scenario({
+    checks: [PREFLIGHT_OK, { id: 2, name: 'live-check-extra', status: 'completed', conclusion: 'failure' }],
+    env: { MB_INFORMATIONAL_CHECKS: 'live-check' },
+  }));
+  assert.equal(s.merged.length, 0);
+});
+
+test('a workflow prefix on the check name is allowed for an informational entry', async () => {
+  const s = await exec(scenario({
+    checks: [PREFLIGHT_OK, { id: 2, name: 'Live check / live-check', status: 'completed', conclusion: 'failure' }],
+    env: { MB_INFORMATIONAL_CHECKS: 'live-check' },
+  }));
+  assert.equal(s.merged.length, 1);
+});
+
+test('only informational checks is not CI: the bot still waits', async () => {
+  const s = await exec(scenario({
+    checks: [{ id: 2, name: 'live-check', status: 'completed', conclusion: 'success' }],
+    env: { MB_INFORMATIONAL_CHECKS: 'live-check' },
+  }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /No CI check/);
+});
+
+test('a malformed informational list refuses every PR (fails closed)', async () => {
+  for (const bad of ['live-check\n.*', 'live-check\n*', 'live`check', '...', 'a'.repeat(101), 'live-check; rm']) {
+    const s = await exec(scenario({
+      checks: [PREFLIGHT_OK, { id: 2, name: 'live-check', status: 'completed', conclusion: 'failure' }],
+      env: { MB_INFORMATIONAL_CHECKS: bad },
+    }));
+    assert.equal(s.merged.length, 0, JSON.stringify(bad));
+    assert.match(s.posted[0], /informational-checks/);
+  }
+});
+
 test('only the newest run of a re-run check counts', async () => {
   const s = await exec(scenario({
     checks: [
