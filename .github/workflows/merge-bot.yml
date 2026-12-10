@@ -13,8 +13,9 @@
 # and pin the `uses:` line to a full commit sha. Setup notes: docs/adopting.md.
 #
 # Safety notes for whoever edits this file:
-# - The caller must use `pull_request_target`, `issue_comment` and
-#   `workflow_run`, so the bot always runs from the default branch and a PR
+# - The caller must use only `issue_comment`, `workflow_run`, `schedule` and
+#   `workflow_dispatch` (never `pull_request` or `pull_request_target`, decision
+#   0008), so the bot always runs from the default branch and a PR
 #   cannot rewrite the bot's own rules. This workflow never checks out
 #   or runs code from a PR. It only reads the GitHub API. (A PR CAN still
 #   change what CI checks, for example scripts/preflight.sh, which is why

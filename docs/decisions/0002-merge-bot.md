@@ -18,7 +18,7 @@ Agents kept being blocked when they tried to merge, even when every rule was met
 - The merge call carries the head sha, so GitHub refuses if a push lands in between.
 - After a merge it posts one comment saying what it checked, and starts the project's CI on main by hand (merges by the Actions token do not trigger push workflows, per GitHub's documentation; Assumption until our first run shows it).
 - If it does not merge, it says what is missing, once per distinct state, on the PR.
-- It runs from the default branch (`pull_request_target`), never from the PR's own files, and it never runs code from a PR. A PR cannot edit the bot's own rules (it can still change what CI checks, see limit 6).
+- It runs from the default branch (since decision 0008 by `issue_comment`, `workflow_run`, `schedule` and `workflow_dispatch`, no longer `pull_request_target`), never from the PR's own files, and it never runs code from a PR. A PR cannot edit the bot's own rules (it can still change what CI checks, see limit 6).
 - Tests: `tests/merge-bot.test.mjs` runs the exact script from the workflow against a fake GitHub (35 cases), in `self-check.yml`.
 
 ## Ask-first items kept out of the automatic path
