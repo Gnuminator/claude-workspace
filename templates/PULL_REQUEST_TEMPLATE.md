@@ -18,7 +18,7 @@ or `Review by <reviewer session or agent name>: not yet at <full head sha>. Find
 
 A push after a pass makes it stale, so the auditor reviews again.
 
-Put your own session id in the reviewer name (for example `auditor session_01abc`), so the merge bot can tell you apart from the author.
+Put an id of your own in the reviewer name, so the merge bot can tell you apart from the author: a `session_...` id the author does not have, or, if you cannot see a different one, a token you make up now, `rv_` plus 24 hex digits (`rv_$(openssl rand -hex 12)`). Never reuse an id that appears in the PR.
 
 ## Merge check (done by the merge bot, never the author)
 When CI is green and the review passes, the author adds the label `ready-to-merge`. The bot then checks, and says so in one comment:

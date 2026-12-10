@@ -60,6 +60,13 @@ async function exec(s) {
     rest: {
       repos: {
         get: wrap({ default_branch: 'main' }),
+        // s.contents maps "ref:path" to the file text. A missing key is a 404, a value of Error is any other failure.
+        getContent: async (p) => {
+          const v = (s.contents || {})[`${p.ref}:${p.path}`];
+          if (v === undefined) throw Object.assign(new Error('Not Found'), { status: 404 });
+          if (v instanceof Error) throw v;
+          return { data: { type: 'file', encoding: 'base64', content: Buffer.from(v, 'utf8').toString('base64') } };
+        },
         compareCommitsWithBasehead: async (p) => {
           if (p.basehead === `${SHA}...main`) {
             // The real API pages the commits, not the files: files come back whole on the first request, at most
@@ -236,7 +243,7 @@ test('a reviewer name without a full session id is refused', async () => {
       comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }],
     }));
     assert.equal(s.merged.length, 0, name);
-    assert.match(s.posted[0], /no full session id/, name);
+    assert.match(s.posted[0], /no full reviewer id/, name);
   }
 });
 
@@ -713,4 +720,164 @@ test('close-issues on: a pull request number in Closes is left alone', async () 
     env: { MB_CLOSE_ISSUES: 'true' },
   }));
   assert.equal(s.closed, undefined);
+});
+
+// ---- Decision 0009: the reviewer id rule and the pin rule ----
+
+const RV = 'rv_' + 'ab12cd34ef56ab12cd34ef56';
+
+test('a reviewer may sign with a self-made rv_ token that is not in the PR', async () => {
+  const s = await exec(scenario({
+    comments: [{ id: 1, author_association: 'OWNER', body: `Review by reviewer ${RV}: pass at ${SHA}. Findings: none open.` }],
+  }));
+  assert.equal(s.merged.length, 1);
+});
+
+test('an rv_ token that also appears in the PR body or a commit is a self review', async () => {
+  for (const where of ['body', 'commit']) {
+    const s = scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by reviewer ${RV}: pass at ${SHA}. Findings: none open.` }] });
+    if (where === 'body') s.pr.body += ` ${RV}`;
+    else s.commits.push({ commit: { message: `x\n\nReviewed-by ${RV.toUpperCase().replace('RV_', 'rv_')}` } });
+    await exec(s);
+    assert.equal(s.merged.length, 0, where);
+    assert.match(s.posted[0], /matches the session that wrote this PR/, where);
+  }
+});
+
+test('a too short or non hex rv_ token is not a reviewer id', async () => {
+  for (const name of ['reviewer rv_abc123', 'reviewer rv_zzzzzzzzzzzzzzzzzzzzzzzz']) {
+    const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }] }));
+    assert.equal(s.merged.length, 0, name);
+    assert.match(s.posted[0], /no full reviewer id/, name);
+  }
+});
+
+// The pin rule is a pure function between two markers, tested on its own with hostile input.
+const pinStart = yml.findIndex((l) => l.includes('// BEGIN pin-rule'));
+const pinEnd = yml.findIndex((l) => l.includes('// END pin-rule'));
+assert.ok(pinStart > 0 && pinEnd > pinStart, 'pin-rule markers found');
+const pinSrc = yml.slice(pinStart, pinEnd + 1).map((l) => l.slice(indent)).join('\n');
+const pinProblem = new Function('clean', `${pinSrc}\nreturn pinProblem;`)((x) => String(x).replace(/[`\r\n]/g, ' ').trim());
+
+const DIR = 'content/kb/pins/';
+const COMMIT = 'c'.repeat(40);
+const repoPin = (over = {}) => ({
+  schema: 'source-pin/1', type: 'source-pin', id: 'docs-aaaa', repo: 'MicrosoftDocs/entra-docs', branch: 'main', commit: COMMIT,
+  retrieved: '2026-12-03', lastSeenLive: '2026-12-03', status: 'live', pathScope: ['a/b', 'c'], licence: 'CC-BY-4.0', licenceCheck: 'read',
+  licenceUrl: 'https://example.invalid/L', attribution: { credit: 'x' }, storage: 's', notes: 'n', created: '2026-12-03', ...over,
+});
+const livePin = (over = {}) => ({
+  schema: 'source-pin/1', type: 'source-pin', id: 'live-1', pinKind: 'live-capture', pages: [{ url: 'https://learn.microsoft.com/intune/a', msDate: '2026-11-13' }],
+  fetchedAt: '2026-12-09', sha256: 'f'.repeat(64), storage: 'private', status: 'live', pathScope: ['plain-live-text-1.md'], licence: 'not-yet-known',
+  licenceCheck: 'assumption', attribution: { credit: 'x', sourceUrl: 'https://learn.microsoft.com/' }, notes: 'n', created: '2026-12-09', ...over,
+});
+const mod = (name) => ({ filename: DIR + name, status: 'modified' });
+const check = (file, base, head) => pinProblem(DIR, file, base === null ? null : JSON.stringify(base), typeof head === 'string' ? head : JSON.stringify(head));
+
+test('pin rule: adding paths to an existing repo pin is allowed', () => {
+  assert.equal(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: ['c', 'a/b', 'new/dir', 'x.md'] })), null);
+});
+
+test('pin rule: a changed commit, repo, branch, licence or any other field is refused', () => {
+  for (const over of [{ commit: 'd'.repeat(40) }, { repo: 'Evil/x' }, { branch: 'dev' }, { licence: 'MIT' }, { licenceUrl: 'https://x/' }, { notes: 'changed' }, { extra: 1 }, { attribution: { credit: 'y' } }]) {
+    assert.match(check(mod('docs-aaaa.json'), repoPin(), repoPin({ ...over, pathScope: ['a/b', 'c', 'd'] })), /other than pathScope/, JSON.stringify(over));
+  }
+});
+
+test('pin rule: a changed commit hidden next to a legal path addition is refused', () => {
+  assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ commit: 'd'.repeat(40), pathScope: ['a/b', 'c', 'ok/path'] })));
+});
+
+test('pin rule: a removed or replaced path is refused', () => {
+  assert.match(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: ['c'] })), /removed or changed/);
+  assert.match(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: ['a/b', 'z'] })), /removed or changed/);
+  assert.match(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: ['a/b', 'c', 'c'] })), /repeated/);
+});
+
+test('pin rule: hostile added paths are refused', () => {
+  for (const p of ['../x', 'a/../../x', 'a/./b', '/abs', 'a//b', 'a/', '', '.', '..', 'a\\b', 'a b', 'a\nb', '%2e%2e/x', 'a/b?x', '~/x', 'C:/x', 'x'.repeat(301), 5, null, { p: 1 }, ['a']]) {
+    assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: ['a/b', 'c', p] })), JSON.stringify(p));
+  }
+});
+
+test('pin rule: a path scope that is not a list is refused', () => {
+  assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: 'a/b' })));
+  assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pathScope: undefined })));
+  assert.ok(check(mod('docs-aaaa.json'), repoPin({ pathScope: [] }), repoPin({ pathScope: ['x'] })));
+});
+
+test('pin rule: a new repo pin disguised as an edit or as a new file is refused', () => {
+  assert.match(check({ filename: DIR + 'new-1111.json', status: 'added' }, null, repoPin({ id: 'new-1111' })), /new repo pin/);
+  assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ id: 'other', pathScope: ['a/b', 'c'] })));
+  assert.ok(check(mod('docs-aaaa.json'), repoPin(), repoPin({ pinKind: 'live-capture' })));
+  assert.ok(check({ filename: DIR + 'docs-aaaa.json', status: 'added' }, JSON.stringify(repoPin()), repoPin()), 'an existing pin shown as new');
+});
+
+test('pin rule: a deleted, renamed, copied or oddly named pin is refused', () => {
+  assert.match(pinProblem(DIR, { filename: DIR + 'docs-aaaa.json', status: 'removed' }, JSON.stringify(repoPin()), null), /deleted/);
+  assert.match(pinProblem(DIR, { filename: DIR + 'b.json', previous_filename: DIR + 'docs-aaaa.json', status: 'renamed' }, null, JSON.stringify(repoPin({ id: 'b' }))), /renamed/);
+  assert.match(pinProblem(DIR, { filename: DIR + 'docs-aaaa.json', previous_filename: 'elsewhere/x.json', status: 'renamed' }, JSON.stringify(repoPin()), JSON.stringify(repoPin())), /renamed/);
+  assert.ok(pinProblem(DIR, { filename: DIR + 'docs-aaaa.json', status: 'copied' }, JSON.stringify(repoPin()), JSON.stringify(repoPin())));
+  for (const name of ['sub/x.json', '../x.json', 'x.JSON', 'x.json.bak', '.json', 'x y.json', 'x.txt']) {
+    assert.ok(pinProblem(DIR, { filename: DIR + name, status: 'modified' }, JSON.stringify(repoPin()), JSON.stringify(repoPin())), name);
+  }
+  assert.ok(pinProblem(DIR, { filename: 'Content/KB/Pins/docs-aaaa.json', status: 'modified' }, JSON.stringify(repoPin()), JSON.stringify(repoPin())), 'other letter case');
+});
+
+test('pin rule: unreadable, non-object or invalid JSON is refused', () => {
+  for (const bad of ['', 'not json', '[]', 'null', '"x"', '{"a":', undefined]) {
+    assert.ok(pinProblem(DIR, mod('docs-aaaa.json'), JSON.stringify(repoPin()), bad), String(bad));
+    assert.ok(pinProblem(DIR, mod('docs-aaaa.json'), bad, JSON.stringify(repoPin())), String(bad));
+  }
+});
+
+test('pin rule: a new or edited live-capture pin is allowed, a bent one is not', () => {
+  assert.equal(check({ filename: DIR + 'live-1.json', status: 'added' }, null, livePin()), null);
+  assert.equal(check(mod('live-1.json'), livePin(), livePin({ pages: [{ url: 'https://learn.microsoft.com/intune/a' }, { url: 'https://learn.microsoft.com/entra/b?view=x'.replace('?view=x', '') }] })), null);
+  const bent = [
+    { repo: 'Evil/x' }, { commit: COMMIT }, { branch: 'main' }, { licence: 'MIT' }, { licenceCheck: 'read' }, { sha256: 'xyz' }, { pathScope: ['a', 'b'] },
+    { pathScope: ['../x'] }, { pathScope: ['d/x.md'] }, { pages: [] }, { pages: [{ url: 'http://learn.microsoft.com/a' }] },
+    { pages: [{ url: 'https://learn.microsoft.com.evil.example/a' }] }, { pages: [{ url: 'https://learn.microsoft.com@evil.example/a' }] },
+    { pages: [{ url: 'https://evil.example/a' }] }, { pages: [{ url: 'https://learn.microsoft.com/a/../b' }] },
+    { pages: [{ url: 'https://learn.microsoft.com/a', publisher: 'blog' }] }, { pages: [{ url: 'https://learn.microsoft.com/a', x: 1 }] },
+    { attribution: { credit: 'x', sourceUrl: 'https://evil.example/' } }, { pinKind: 'repo-commit' },
+  ];
+  for (const over of bent) assert.ok(check({ filename: DIR + 'live-1.json', status: 'added' }, null, livePin(over)), JSON.stringify(over));
+  assert.ok(check(mod('live-1.json'), livePin(), livePin({ id: 'live-2' })), 'id change');
+});
+
+test('end to end: a path-only pin PR with a good review is merged by the bot', async () => {
+  const f = DIR + 'docs-aaaa.json';
+  const s = await exec(scenario({
+    files: [{ filename: f, status: 'modified' }, { filename: 'content/kb/records/r1.json', status: 'added' }],
+    contents: { [`main:${f}`]: JSON.stringify(repoPin()), [`${SHA}:${f}`]: JSON.stringify(repoPin({ pathScope: ['a/b', 'c', 'd'] })) },
+    env: { MB_PIN_DIR: DIR },
+  }));
+  assert.equal(s.merged.length, 1);
+});
+
+test('end to end: a pin PR with a changed commit, an unreadable file or no pin rule input is not handled by the bot as path only', async () => {
+  const f = DIR + 'docs-aaaa.json';
+  const files = [{ filename: f, status: 'modified' }];
+  const bentHead = JSON.stringify(repoPin({ commit: 'd'.repeat(40) }));
+  let s = await exec(scenario({ files, contents: { [`main:${f}`]: JSON.stringify(repoPin()), [`${SHA}:${f}`]: bentHead }, env: { MB_PIN_DIR: DIR } }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /pin file .*docs-aaaa\.json/);
+  s = await exec(scenario({ files, contents: { [`main:${f}`]: new Error('boom'), [`${SHA}:${f}`]: JSON.stringify(repoPin()) }, env: { MB_PIN_DIR: DIR } }));
+  assert.equal(s.merged.length, 0, 'a read error fails closed');
+  s = await exec(scenario({ files, contents: { [`${SHA}:${f}`]: JSON.stringify(repoPin()) }, env: { MB_PIN_DIR: DIR } }));
+  assert.equal(s.merged.length, 0, 'a missing old file for an edit fails closed');
+  s = await exec(scenario({ files: [{ filename: 'Content/KB/Pins/x.json', status: 'added' }], env: { MB_PIN_DIR: DIR } }));
+  assert.equal(s.merged.length, 0, 'other letter case is still a pin change');
+});
+
+test('end to end: a rename out of the pin folder is refused', async () => {
+  const s = await exec(scenario({ files: [{ filename: 'docs/x.json', previous_filename: DIR + 'docs-aaaa.json', status: 'renamed' }], env: { MB_PIN_DIR: DIR } }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /renamed/);
+});
+
+test('end to end: without pin-dir set, the bot behaves as before', async () => {
+  const s = await exec(scenario({ files: [{ filename: DIR + 'docs-aaaa.json', status: 'modified' }] }));
+  assert.equal(s.merged.length, 1);
 });
