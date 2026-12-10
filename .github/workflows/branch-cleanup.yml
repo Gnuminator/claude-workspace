@@ -1,0 +1,72 @@
+# Reusable workflow. Deletes branches whose pull request was merged (tip unchanged since) and have no open PR,
+# and lists unmerged branches with no activity for a long time (never deletes those).
+# Call it on a schedule from each project:
+#
+#   on:
+#     schedule: [{ cron: "17 4 * * *" }]
+#     workflow_dispatch:
+#   permissions: { contents: write, pull-requests: read }
+#   jobs:
+#     cleanup:
+#       uses: Gnuminator/claude-workspace/.github/workflows/branch-cleanup.yml@main
+name: Branch cleanup (reusable)
+on:
+  workflow_call:
+    inputs:
+      patterns:
+        description: Space separated branch prefixes agents create
+        type: string
+        default: "claude/ lane/"
+      stale-days:
+        description: Unmerged branches idle this long are reported, not deleted
+        type: number
+        default: 30
+      dry-run:
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete merged branches, report stale ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PATTERNS: ${{ inputs.patterns }}
+          STALE_DAYS: ${{ inputs.stale-days }}
+          DRY: ${{ inputs.dry-run }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -f
+          # A branch is deleted only if a pull request MERGED INTO THE DEFAULT BRANCH used exactly this
+          # branch tip as its head (so squash and rebase merges count, a brand new
+          # empty branch does not, and commits added after the merge are kept),
+          # and no open PR uses the branch.
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          open=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')
+          merged=$(gh api --paginate "repos/$REPO/pulls?state=closed&per_page=100" \
+            --jq '.[] | select(.merged_at != null) | select(.base.ref == "'"$default"'") | select(.head.repo.full_name == "'"$REPO"'") | "\(.head.ref) \(.head.sha)"')
+          branches=$(gh api --paginate "repos/$REPO/branches?per_page=100" --jq '.[] | "\(.name) \(.commit.sha)"')
+          now=$(date +%s)
+          while read -r b sha; do
+            [ -n "$b" ] || continue
+            match=no
+            for p in $PATTERNS; do case "$b" in "$p"*) match=yes;; esac; done
+            [ "$match" = yes ] || continue
+            if grep -xF -- "$b" <<< "$open" > /dev/null; then continue; fi
+            if grep -xF -- "$b $sha" <<< "$merged" > /dev/null; then
+              echo "merged, deleting: $b"
+              [ "$DRY" = true ] || gh api -X DELETE "repos/$REPO/git/refs/heads/$b"
+            else
+              last=$(gh api "repos/$REPO/commits/$sha" --jq .commit.committer.date)
+              age=$(( (now - $(date -d "$last" +%s)) / 86400 ))
+              if [ "$age" -ge "$STALE_DAYS" ]; then
+                echo "STALE (not merged as is, ${age} days, kept): $b" | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          done <<< "$branches"

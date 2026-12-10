@@ -1,0 +1,11 @@
+{
+  "name": "claude-workspace",
+  "owner": { "name": "the owner" },
+  "plugins": [
+    {
+      "name": "workspace",
+      "source": "./plugins/workspace",
+      "description": "How-we-work skills and agents: present decisions, ship a lane, write handovers, independent audit, cheap reader"
+    }
+  ]
+}

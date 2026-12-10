@@ -1,0 +1,5 @@
+{
+  "name": "workspace",
+  "version": "0.1.0",
+  "description": "Shared how-we-work behaviour from the claude-workspace repo: decision format, lane shipping, handovers, auditor and reader agents."
+}

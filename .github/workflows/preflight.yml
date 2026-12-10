@@ -1,0 +1,38 @@
+# Reusable workflow. A project calls it from its own .github/workflows/ci.yml:
+#
+#   jobs:
+#     preflight:
+#       uses: Gnuminator/claude-workspace/.github/workflows/preflight.yml@main
+#       with:
+#         command: sh scripts/preflight.sh
+#
+# Note: calling a workflow stored in a PRIVATE repo needs a one-time setting on
+# this repo (Settings > Actions > General > Access). See docs/adopting.md.
+name: Preflight (reusable)
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: Command that runs every check, the same one agents run before pushing
+        type: string
+        default: sh scripts/preflight.sh
+      node-version:
+        description: Node version, or empty to skip Node setup
+        type: string
+        default: "22"
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: inputs.node-version != ''
+        with:
+          node-version: ${{ inputs.node-version }}
+      - name: Preflight
+        env:
+          CMD: ${{ inputs.command }}
+        run: bash -c "$CMD"

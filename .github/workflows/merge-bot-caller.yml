@@ -1,0 +1,43 @@
+# This repo's own caller of the shared merge bot, copied from templates/merge-bot-caller.yml.
+# Decision: docs/decisions/0004-keep-only-the-guardrails.md. The owner merges changes to the files in
+# `protected-paths` below by hand. Everything else is merged by the bot after an independent review pass.
+name: Merge bot
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, ready_for_review]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Self check]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  issues: write
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+jobs:
+  merge:
+    # Skipped runs cost no Actions minutes, so only wake up for events that can change the answer.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' && (github.event.action == 'ready_for_review' || contains(fromJSON('["ready-to-merge","hold","needs-owner","major-release"]'), github.event.label.name))) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, 'Review by ')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success')
+    uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@dbbfb40454ad2c15af269d365a7fd34969d15a44  # claude-workspace initial public commit (fresh history, 2026-12-10); bump deliberately, in its own PR
+    with:
+      post-merge-workflow: self-check.yml
+      protected-paths: |
+        .github/workflows/
+        .github/actions/
+        .claude/
+        tests/merge-bot.test.mjs
+        scripts/preflight.sh
+        scripts/secret-scan.mjs
+        scripts/secret-scan-allow.txt
+        tests/secret-scan.test.mjs
+        scripts/check-workflow-pins.mjs
+        tests/check-workflow-pins.test.mjs
+        tests/preflight.test.mjs
+        templates/merge-bot-caller.yml

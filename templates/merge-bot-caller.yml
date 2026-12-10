@@ -1,0 +1,48 @@
+# Copy to .github/workflows/merge-bot.yml in the project.
+# Replace <full-sha> with the claude-workspace commit that has merge-bot.yml, and keep the pin comment.
+# The project's CI workflow must be named "CI" and have a `workflow_dispatch:` trigger
+# (merges made by the bot do not start push workflows on their own; the bot starts CI by hand).
+# Setup steps for the owner: docs/adopting.md, section 5.
+name: Merge bot
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, ready_for_review]
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+  # Backstop so nothing depends on a wake-up alone (decision M365 0017). Every run that reaches a runner costs a whole
+  # minute of Actions time even when it finds nothing to do, so keep it rare (M365 decision 0018: every third hour).
+  schedule:
+    - cron: '17 */3 * * *'
+permissions:
+  issues: write
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+jobs:
+  merge:
+    # Skipped runs cost no Actions minutes, so only wake up for events that can change the answer (M365 decision 0018):
+    # the label added, a block label taken off, a pass on a PR that already has the label (a first pass is followed
+    # by the label, which wakes the bot), a draft marked ready, a manual run and the schedule.
+    # This version assumes the reviewer posts the pass first and then adds the label.
+    if: >-
+      github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+      (github.event_name == 'pull_request_target' && (github.event.action == 'ready_for_review' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ready-to-merge') ||
+        (github.event.action == 'unlabeled' && contains(fromJSON('["hold","needs-owner","major-release"]'), github.event.label.name)))) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, 'Review by ') && contains(github.event.comment.body, ': pass at ') && contains(github.event.issue.labels.*.name, 'ready-to-merge')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@<full-sha>  # claude-workspace <date>; bump deliberately, in its own PR
+    # Optional inputs: block-labels, protected-paths, merge-method, ignore-checks, post-merge-workflow, dry-run,
+    # allow-behind-without-overlap, freeze-when-main-red, freeze-bypass-label (see M365 decision 0017).
+    # Both new switches are off by default. To use them, set `allow-behind-without-overlap: true` and
+    # `freeze-when-main-red: true` here. The workflow_run line in `if:` above already wakes the bot on a green push
+    # run on the default branch, which a freeze needs in order to lift (change `head_branch` if yours is not main).
+    # Setting protected-paths replaces the default list, so repeat the defaults you still want.
+    # The default (since 3 Dec 2026) is the folders `.github/workflows/`, `.github/actions/` and `.claude/`: protect
+    # whole folders, because a new workflow file gets a write token and could switch the bot off. Add the other
+    # guardrails the owner merges by hand: the secret scan, preflight, the autopilot stop and control logic.

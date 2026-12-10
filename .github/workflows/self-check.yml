@@ -1,0 +1,19 @@
+name: Self check
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # One script, the same one agents run before pushing: secret scan, dashes, syntax, tests, pins, manifests.
+      - name: Preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/preflight.sh

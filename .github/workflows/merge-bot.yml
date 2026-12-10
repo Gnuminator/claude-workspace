@@ -1,0 +1,482 @@
+# Reusable workflow: the merge bot.
+#
+# What it does: merges a pull request that carries the label `ready-to-merge`
+# once the operating model's three checks hold (docs/operating-model.md,
+# "Who merges and how a review is recorded"), plus a few extra guards. The
+# merge is done with the workflow's own GITHUB_TOKEN, so the merger is
+# github-actions[bot] and never the PR's author.
+#
+# It does NOT approve anything on its own. It only checks, so agents add a
+# label instead of merging.
+#
+# A project calls it from its own workflow. Copy templates/merge-bot-caller.yml
+# and pin the `uses:` line to a full commit sha. Setup notes: docs/adopting.md.
+#
+# Safety notes for whoever edits this file:
+# - The caller must use `pull_request_target`, `issue_comment` and
+#   `workflow_run`, so the bot always runs from the default branch and a PR
+#   cannot rewrite the bot's own rules. This workflow never checks out
+#   or runs code from a PR. It only reads the GitHub API. (A PR CAN still
+#   change what CI checks, for example scripts/preflight.sh, which is why
+#   the review matters. See docs/decisions/0002-merge-bot.md, limits.)
+# - PR titles, bodies, comments and file names are untrusted text. They are
+#   only compared as strings and never put into a shell command.
+name: Merge bot (reusable)
+on:
+  workflow_call:
+    inputs:
+      label:
+        description: Label an agent adds when the PR is ready to merge
+        type: string
+        default: ready-to-merge
+      block-labels:
+        description: One per line. A PR with any of these is never merged by the bot
+        type: string
+        default: |
+          needs-owner
+          major-release
+          hold
+      protected-paths:
+        description: One per line. A PR that changes any of these is never merged by the bot. A trailing slash means a whole folder
+        type: string
+        default: |
+          .github/workflows/
+          .github/actions/
+          .claude/
+      protected-delete-paths:
+        description: One per line. A PR that deletes, or renames away, any file under one of these is never merged by the bot. Adding or editing files there is not blocked by this input. A trailing slash means a whole folder; a line without one names one file. Empty to skip (decision M365 0026)
+        type: string
+        default: ''
+      merge-method:
+        description: merge, squash or rebase
+        type: string
+        default: merge
+      ignore-checks:
+        description: One per line. Check runs whose name contains this text (any case) are not counted, so the bot does not wait for itself
+        type: string
+        default: |
+          merge bot
+      post-merge-workflow:
+        description: Workflow file to start on the default branch after a merge (merges made with GITHUB_TOKEN do not trigger push workflows by themselves). Empty to skip
+        type: string
+        default: ci.yml
+      allow-behind-without-overlap:
+        description: Merge a passed PR that is behind the default branch when no file changed on the default branch since the PR branched overlaps a file the PR changes (decision M365 0017). Off keeps the strict rule that a PR must be up to date
+        type: boolean
+        default: false
+      freeze-when-main-red:
+        description: Wait with every merge while the latest finished run of post-merge-workflow on the default branch is red, except PRs with the bypass label (decision M365 0017)
+        type: boolean
+        default: false
+      freeze-bypass-label:
+        description: Label that lets a PR merge while the default branch is red, for the PR that fixes it
+        type: string
+        default: fixes-main
+      close-issues:
+        description: After a merge, close the open issues named by a line that is exactly "Closes #N" (also Fixes, Resolves) in the PR body, because a merge made with GITHUB_TOKEN does not close them. The caller must grant issues write. Off by default
+        type: boolean
+        default: false
+      dry-run:
+        description: Evaluate and log only. No comments, no merges
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+  issues: write
+jobs:
+  merge:
+    name: Merge bot
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: merge-bot-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Check labelled pull requests and merge the ones that qualify
+        uses: actions/github-script@v7
+        env:
+          MB_LABEL: ${{ inputs.label }}
+          MB_BLOCK_LABELS: ${{ inputs.block-labels }}
+          MB_PROTECTED_PATHS: ${{ inputs.protected-paths }}
+          MB_PROTECTED_DELETE_PATHS: ${{ inputs.protected-delete-paths }}
+          MB_MERGE_METHOD: ${{ inputs.merge-method }}
+          MB_IGNORE_CHECKS: ${{ inputs.ignore-checks }}
+          MB_POST_WORKFLOW: ${{ inputs.post-merge-workflow }}
+          MB_ALLOW_BEHIND: ${{ inputs.allow-behind-without-overlap }}
+          MB_FREEZE_RED: ${{ inputs.freeze-when-main-red }}
+          MB_BYPASS_LABEL: ${{ inputs.freeze-bypass-label }}
+          MB_CLOSE_ISSUES: ${{ inputs.close-issues }}
+          MB_DRY_RUN: ${{ inputs.dry-run }}
+        with:
+          script: |
+            // BEGIN merge-gate
+            const { owner, repo } = context.repo;
+            const lines = (s) => (s || '').split('\n').map((x) => x.trim()).filter(Boolean);
+            const label = (process.env.MB_LABEL || 'ready-to-merge').trim();
+            const blockLabels = lines(process.env.MB_BLOCK_LABELS).map((x) => x.toLowerCase());
+            const protectedPaths = lines(process.env.MB_PROTECTED_PATHS);
+            const protectedDeletePaths = lines(process.env.MB_PROTECTED_DELETE_PATHS);
+            const ignoreChecks = lines(process.env.MB_IGNORE_CHECKS).map((x) => x.toLowerCase());
+            const mergeMethod = (process.env.MB_MERGE_METHOD || 'merge').trim();
+            const postWorkflow = (process.env.MB_POST_WORKFLOW || '').trim();
+            const dryRun = process.env.MB_DRY_RUN === 'true';
+            const allowBehind = process.env.MB_ALLOW_BEHIND === 'true';
+            const freezeRed = process.env.MB_FREEZE_RED === 'true';
+            const closeIssues = process.env.MB_CLOSE_ISSUES === 'true';
+            const bypassLabel = (process.env.MB_BYPASS_LABEL || 'fixes-main').trim().toLowerCase();
+            const MARK = '<!-- merge-bot -->';
+            const PASS = /^Review by (.+?): pass at ([0-9a-f]{40})\. Findings: none open\.$/;
+            const NOT_YET = /^Review by (.+?): not yet at ([0-9a-f]{40})\. Findings: .+$/;
+            // A reviewer name must carry a full session id (real ones are "session_" plus 20 or more letters and digits).
+            const FULL_SESSION_ID = /(?<![0-9a-z])session_[0-9a-z]{20,}/g;
+            const OK_CONCLUSIONS = ['success', 'skipped', 'neutral'];
+            const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+            const clean = (s) => String(s).replace(/[`\r\n]/g, ' ').trim();
+            const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+            const repoInfo = await github.rest.repos.get({ owner, repo });
+            const defaultBranch = repoInfo.data.default_branch;
+
+            const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+            const candidates = open
+              .filter((p) => p.labels.some((l) => l.name === label))
+              .sort((a, b) => a.number - b.number);
+            core.info(`Open PRs with label ${label}: ${candidates.map((p) => '#' + p.number).join(', ') || 'none'}`);
+
+            async function reviewVerdict(n, pr, comments) {
+              // Session ids of whoever wrote the PR, read from the PR text and commit messages.
+              const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n, per_page: 100 });
+              const text = [pr.body || '', ...commits.map((c) => c.commit.message)].join('\n');
+              const authorIds = [...new Set(text.match(/(session|cmsg)_[0-9A-Za-z]+/g) || [])].map((x) => x.toLowerCase());
+              // A PR that names no author session at all cannot be checked for independence, so it fails closed.
+              // A stray word like "session_id" does not count: it must be a full session id.
+              const noAuthorSession = !authorIds.some((id) => new RegExp(`^${FULL_SESSION_ID.source}$`).test(id));
+              let state = null;
+              let selfSeen = null;
+              let badName = null;
+              for (const c of comments) {
+                if (!TRUSTED.includes(c.author_association)) continue;
+                for (const raw of (c.body || '').split('\n')) {
+                  const line = raw.trim().replace(/^`+|`+$/g, '').trim();
+                  const pass = line.match(PASS);
+                  const notYet = line.match(NOT_YET);
+                  if (pass && pass[2] === pr.head.sha) {
+                    const name = pass[1];
+                    const lower = name.toLowerCase();
+                    const reviewerIds = lower.match(FULL_SESSION_ID) || [];
+                    // Same session if the ids are equal, or one is a cut-down copy of the other.
+                    const sameAsAuthor = authorIds.some((id) => lower.includes(id) || reviewerIds.some((r) => r.startsWith(id) || id.startsWith(r)));
+                    if (sameAsAuthor) selfSeen = name;
+                    else if (reviewerIds.length === 0) badName = name;
+                    else state = { ok: true, name };
+                  } else if (notYet && notYet[2] === pr.head.sha) {
+                    state = { ok: false, name: notYet[1] };
+                  }
+                }
+              }
+              return { state, selfSeen, badName, noAuthorSession };
+            }
+
+            // Wait for the post merge run on the default branch that the last merge started. Returns 'green', 'red'
+            // or something else that is not green. Only a run NEWER than `baseline` (the newest run id read just before
+            // the merge started its own) counts, so the result of an older run can never stand in for it. A run that
+            // is not listed yet is given a grace period, and if none appears the answer is 'no run'.
+            const WAIT_STEP_MS = Number(process.env.MB_WAIT_STEP_MS || 5000);
+            const WAIT_GRACE_MS = Number(process.env.MB_WAIT_GRACE_MS || 20000);
+            const WAIT_MAX_MS = Number(process.env.MB_WAIT_MAX_MS || 240000);
+            const BUDGET_MS = Number(process.env.MB_BUDGET_MS || 600000); // no new merge after this, so the job timeout never cuts one off
+            const T0 = Date.now();
+            const runId = (w) => Number(w.id) || 0;
+            async function latestMainRunId() {
+              try {
+                const res = await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: postWorkflow, branch: defaultBranch, per_page: 10 });
+                return Math.max(0, ...(res.data.workflow_runs || []).map(runId));
+              } catch (e) {
+                core.warning(`Could not read the main branch runs: ${e.message}`);
+                return null;
+              }
+            }
+            async function waitForMainRun(baseline) {
+              const start = Date.now();
+              while (Date.now() - start < WAIT_MAX_MS) {
+                await sleep(WAIT_STEP_MS);
+                let runs;
+                try {
+                  runs = (await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: postWorkflow, branch: defaultBranch, per_page: 10 })).data.workflow_runs || [];
+                } catch (e) {
+                  continue;
+                }
+                const fresh = runs.filter((w) => runId(w) > baseline);
+                if (fresh.some((w) => w.status && w.status !== 'completed')) continue;
+                if (fresh.length) {
+                  const newest = fresh.sort((a, b) => runId(b) - runId(a))[0];
+                  return newest.conclusion === 'success' ? 'green' : newest.conclusion === 'cancelled' ? 'cancelled' : 'red';
+                }
+                if (Date.now() - start >= WAIT_GRACE_MS) return 'no run';
+              }
+              return 'timeout';
+            }
+
+            // Is the branch current enough to merge? Returns { stop: text } when not, or { ok: true, note } when it is.
+            // Strict mode: any commit behind is a stop. With allow-behind-without-overlap, a branch that is behind is
+            // fine when no file changed on the default branch since the PR branched is also a file the PR changes
+            // (a renamed file counts under both names). If that cannot be proven (too many files, an API error),
+            // it counts as behind. A textual conflict is still caught by GitHub's mergeable flag.
+            async function branchCheck(pr, sha, names) {
+              const cmp = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${pr.base.ref}...${sha}` });
+              const behind = cmp.data.behind_by;
+              if (!(behind > 0)) return { ok: true, note: '' };
+              const strict = `The branch is ${behind} commit(s) behind \`${pr.base.ref}\`. Update it, then the review must be repeated for the new sha.`;
+              if (!allowBehind) return { stop: strict };
+              const onBase = [];
+              try {
+                // One request only: the compare API pages the commits, not the files, and returns at most 300
+                // files with no sign that it cut the list. So 300 files or more means "cannot tell".
+                const res = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${sha}...${pr.base.ref}` });
+                const files = res.data.files || [];
+                if (files.length >= 300) return { stop: `${strict} (300 or more files changed on \`${pr.base.ref}\` since this branch started, too many to check for overlap.)` };
+                onBase.push(...files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)));
+              } catch (e) {
+                return { stop: `${strict} (Could not list the files changed on \`${pr.base.ref}\`: ${clean(e.message)}.)` };
+              }
+              const mine = new Set(names);
+              const hit = onBase.find((f) => mine.has(f));
+              if (hit) return { stop: `The branch is ${behind} commit(s) behind \`${pr.base.ref}\`, and \`${clean(hit)}\` changed on both. Update it, then the review must be repeated for the new sha.` };
+              return { ok: true, note: ` The branch is ${behind} commit(s) behind \`${pr.base.ref}\` but none of the ${onBase.length} file(s) changed there overlap this PR's files, so it was merged as is.` };
+            }
+
+            // State of the post merge workflow on the default branch, read fresh every time (never cached, so a
+            // merge earlier in this run is seen): { running } when a run is queued or in progress, { red } when
+            // the latest finished run (success, failure or timed out) failed. A read error says nothing is wrong.
+            async function mainState() {
+              if (!freezeRed || !postWorkflow) return {};
+              try {
+                const res = await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: postWorkflow, branch: defaultBranch, per_page: 10 });
+                const runs = res.data.workflow_runs || [];
+                const running = runs.find((w) => w.status && w.status !== 'completed');
+                const done = runs.find((w) => (!w.status || w.status === 'completed') && ['success', 'failure', 'timed_out'].includes(w.conclusion));
+                return { running, red: done && done.conclusion !== 'success' ? done : null };
+              } catch (e) {
+                core.warning(`Could not read the main branch runs: ${e.message}`);
+                return {};
+              }
+            }
+
+            async function evaluate(n) {
+              let pr = (await github.rest.pulls.get({ owner, repo, pull_number: n })).data;
+              for (let i = 0; i < 3 && pr.mergeable === null; i++) {
+                await sleep(2000);
+                pr = (await github.rest.pulls.get({ owner, repo, pull_number: n })).data;
+              }
+              const sha = pr.head.sha;
+              const stop = []; // needs a person or a fix, will not fix itself
+              const wait = []; // expected to resolve by itself, bot checks again later
+
+              // Ask-first items stay with the owner.
+              if (pr.draft) stop.push('The PR is still a draft.');
+              if (pr.base.ref !== defaultBranch) stop.push(`It targets \`${clean(pr.base.ref)}\`, not \`${defaultBranch}\`.`);
+              const have = pr.labels.map((l) => l.name.toLowerCase());
+              for (const b of blockLabels) {
+                if (have.includes(b)) stop.push(`It carries the label \`${b}\`, so the owner decides. Merge it by hand once he has.`);
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: n, per_page: 100 });
+              const names = files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean));
+              for (const p of protectedPaths) {
+                const hit = names.find((f) => (p.endsWith('/') ? f.startsWith(p) : f === p));
+                if (hit) stop.push(`It changes \`${clean(hit)}\`, which is an ask-first path (\`${p}\`). The owner merges this one by hand.`);
+              }
+
+              // Removing a file (or renaming it away) under a delete-protected path is the owner's call. Adding and editing is not blocked here.
+              const goneNames = files.flatMap((f) => (f.status === 'removed' ? [f.filename] : f.status === 'renamed' && f.previous_filename ? [f.previous_filename] : []));
+              for (const p of protectedDeletePaths) {
+                const hit = goneNames.find((f) => (p.endsWith('/') ? f.startsWith(p) : f === p));
+                if (hit) stop.push(`It deletes or renames away \`${clean(hit)}\`, which is delete-protected (\`${p}\`). The owner merges this one by hand.`);
+              }
+
+              // 1. CI green on the head sha.
+              const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: sha, per_page: 100 });
+              const latest = new Map();
+              for (const r of runs) {
+                if (ignoreChecks.some((i) => r.name.toLowerCase().includes(i))) continue;
+                const prev = latest.get(r.name);
+                if (!prev || r.id > prev.id) latest.set(r.name, r);
+              }
+              const checks = [...latest.values()];
+              // A job that waits on another job may have no check run yet, so also look at the workflow runs.
+              const wfRuns = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: sha, per_page: 100 });
+              const wfRunning = wfRuns.filter((w) => w.status !== 'completed' && !ignoreChecks.some((i) => String(w.name).toLowerCase().includes(i)));
+              if (checks.length === 0) {
+                wait.push('No CI check has reported on this commit yet.');
+              } else {
+                const running = checks.filter((r) => r.status !== 'completed');
+                const failed = checks.filter((r) => r.status === 'completed' && !OK_CONCLUSIONS.includes(r.conclusion));
+                for (const r of failed) stop.push(`CI check \`${clean(r.name)}\` ended as ${r.conclusion}.`);
+                if (running.length) wait.push(`CI is still running: ${running.map((r) => '`' + clean(r.name) + '`').join(', ')}.`);
+                if (!running.length && wfRunning.length) wait.push(`A workflow is still running: ${wfRunning.map((w) => '`' + clean(w.name) + '`').join(', ')}.`);
+                if (!failed.length && !running.length && !checks.some((r) => r.conclusion === 'success')) {
+                  stop.push('Every CI check was skipped or neutral, so nothing has really been checked.');
+                }
+              }
+
+              // 2. Independent review comment naming this exact sha.
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: n, per_page: 100 });
+              const { state, selfSeen, badName, noAuthorSession } = await reviewVerdict(n, pr, comments);
+              if (noAuthorSession) {
+                stop.push('The PR body and commits name no author session id (a `session_...` link), so independence cannot be checked. Add the session link, or the owner merges this one by hand.');
+              } else if (state && state.ok) {
+                // fine
+              } else if (state && !state.ok) {
+                stop.push(`The latest review at \`${sha}\` says "not yet" (by \`${clean(state.name)}\`).`);
+              } else if (selfSeen) {
+                stop.push(`The only passing review at \`${sha}\` is by \`${clean(selfSeen)}\`, a name that matches the session that wrote this PR. A different session must review.`);
+              } else if (badName) {
+                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no full session id (\`session_\` plus at least 20 letters and digits). The reviewer must put its own full session id in the name.`);
+              } else {
+                wait.push(`No \`Review by <name>: pass at ${sha}. Findings: none open.\` comment yet. A review of an older commit does not count.`);
+              }
+
+              // 3. Branch up to date with the default branch.
+              const branch = await branchCheck(pr, sha, names);
+              if (branch.stop) stop.push(branch.stop);
+
+              // Red main freezes merges until main is green again. The PR that fixes main carries the bypass label.
+              // A run still going on main (for example the one started by the last merge) is waited for too, so the
+              // result of one merge is known before the next one lands.
+              const mainNow = await mainState();
+              if (!have.includes(bypassLabel)) {
+                if (mainNow.running) {
+                  wait.push(`Merges wait for the \`${postWorkflow}\` run that is still going on \`${defaultBranch}\`. They resume when it has finished green.`);
+                } else if (mainNow.red) {
+                  wait.push(`Merges are paused: the latest \`${postWorkflow}\` run on \`${defaultBranch}\` ended as ${mainNow.red.conclusion}. They resume when \`${defaultBranch}\` is green again. A PR that fixes it carries the label \`${bypassLabel}\`.`);
+                }
+              }
+
+              // Merge conflicts.
+              if (pr.mergeable === false) stop.push('GitHub reports merge conflicts.');
+              else if (pr.mergeable === null) wait.push('GitHub has not yet worked out whether this merges cleanly.');
+
+              return { pr, sha, stop, wait, reviewer: state && state.ok ? state.name : null, comments, names, behindNote: branch.note || '' };
+            }
+
+            async function say(n, comments, body) {
+              const full = `${MARK}\n${body}`;
+              const lastBot = [...comments].reverse().find((c) => (c.body || '').startsWith(MARK));
+              if (lastBot && lastBot.body === full) {
+                core.info(`#${n}: same message as last time, not posting again.`);
+                return;
+              }
+              if (dryRun) {
+                core.info(`#${n}: dry run, would post:\n${full}`);
+                return;
+              }
+              await github.rest.issues.createComment({ owner, repo, issue_number: n, body: full });
+            }
+
+            // When this run stops early with merge-ready PRs still waiting (time budget used up, or the main run it
+            // waited for did not finish in time), it starts its own next run, so the wait is not the schedule's gap.
+            // Only after a merge in this run, so it cannot loop without progress, and never after a red main run
+            // (the pause then lifts when someone fixes main) or a main run that could not be started.
+            let mergedNow = 0;
+            let startAgain = false;
+            for (const [idx, cand] of candidates.entries()) {
+              if (freezeRed && postWorkflow && Date.now() - T0 > BUDGET_MS) {
+                core.info('Time budget for this run is used up. The rest wait for the next run.');
+                startAgain = mergedNow > 0;
+                break;
+              }
+              const n = cand.number;
+              const r = await evaluate(n);
+              const problems = [...r.stop, ...r.wait];
+              if (problems.length > 0) {
+                core.info(`#${n}: not merging. ${problems.join(' | ')}`);
+                await say(n, r.comments, `Not merged yet (checked at \`${r.sha}\`):\n${problems.map((p) => '- ' + p).join('\n')}\n\nThe merge bot checks again on every new review comment, finished CI run, or when the \`${label}\` label is added again.`);
+                continue;
+              }
+              if (dryRun) {
+                core.info(`#${n}: dry run, all checks hold, would merge at ${r.sha}.`);
+                continue;
+              }
+              // Main may have moved since the check above (a hand merge, another run): look once more.
+              const again = await branchCheck(r.pr, r.sha, r.names);
+              if (again.stop) {
+                await say(n, r.comments, `Not merged yet (checked at \`${r.sha}\`):\n- Just before the merge: ${again.stop}\n\nThe merge bot checks again on every new review comment, finished CI run, or when the \`${label}\` label is added again.`);
+                continue;
+              }
+              if (again.note) r.behindNote = again.note;
+              try {
+                await github.rest.pulls.merge({ owner, repo, pull_number: n, sha: r.sha, merge_method: mergeMethod });
+              } catch (e) {
+                core.warning(`#${n}: merge refused: ${e.message}`);
+                await say(n, r.comments, `Merge refused by GitHub at \`${r.sha}\`: ${clean(e.message)}`);
+                continue;
+              }
+              let post = '';
+              const baseline = freezeRed && postWorkflow ? await latestMainRunId() : null;
+              if (postWorkflow) {
+                try {
+                  await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: postWorkflow, ref: defaultBranch });
+                  post = ` Started \`${postWorkflow}\` on \`${defaultBranch}\` so the checks run again after the merge.`;
+                } catch (e) {
+                  post = ` Could not start \`${postWorkflow}\` on \`${defaultBranch}\` (${clean(e.message)}). Someone must run the main checks by hand.`;
+                }
+              }
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: n,
+                body: `${MARK}\nMerge check by the merge bot: CI is green on \`${r.sha}\`, \`Review by ${clean(r.reviewer)}: pass\` names the same sha, and the branch is ${r.behindNote ? 'behind' : 'up to date with'} \`${defaultBranch}\`.${r.behindNote} Merged (${mergeMethod}).${post}`,
+              });
+              core.info(`#${n}: merged at ${r.sha}`);
+              mergedNow += 1;
+              // A merge made with GITHUB_TOKEN does not close the issues the PR names (seen 4 Dec 2026), so close them here.
+              // Only a line that is exactly "Closes #N" counts, never a sentence like "Closes #5 is NOT done".
+              // A failure here (for example the caller did not grant issues write) never undoes or blocks the merge.
+              if (closeIssues) {
+                const named = [...new Set([...String(r.pr.body || '').matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:Closes|Fixes|Resolves) #(\d+)(?:[ \t]*$|\.|[ \t]+\()/gim)].map((m) => Number(m[1])))];
+                for (const num of named) {
+                  try {
+                    const issue = (await github.rest.issues.get({ owner, repo, issue_number: num })).data;
+                    if (issue.pull_request || issue.state !== 'open') continue;
+                    for (const l of issue.labels || []) {
+                      const name = typeof l === 'string' ? l : l.name;
+                      if (name.startsWith('status:')) await github.rest.issues.removeLabel({ owner, repo, issue_number: num, name });
+                    }
+                    await github.rest.issues.update({ owner, repo, issue_number: num, state: 'closed', state_reason: 'completed' });
+                    await github.rest.issues.createComment({ owner, repo, issue_number: num, body: `Closed by the merge bot: PR #${n} merged.` });
+                    core.info(`#${n}: closed issue #${num}`);
+                  } catch (e) {
+                    core.warning(`#${n}: could not close issue #${num}: ${e.message}`);
+                  }
+                }
+              }
+              // With the freeze on, wait here for the main run this merge started, and go on to the next PR only when
+              // it is green. (A run started with the bot's own token does not wake the caller when it ends, so waiting
+              // in this run is the only dependable way to see its result.) If it is red, still running after the
+              // limit, or could not be started, stop: the next wake-up sees main's state.
+              if (freezeRed && postWorkflow) {
+                const verdict = post.includes('Could not start') ? 'not started' : baseline === null ? 'unknown' : await waitForMainRun(baseline);
+                core.info(`Freeze is on: main checks after #${n} are ${verdict}.`);
+                if (verdict !== 'green') {
+                  startAgain = ['timeout', 'cancelled', 'no run'].includes(verdict) && idx < candidates.length - 1;
+                  break;
+                }
+              }
+            }
+            if (startAgain && !dryRun) {
+              // GITHUB_WORKFLOW_REF names the caller's workflow file, for example o/r/.github/workflows/merge-bot.yml@refs/heads/main.
+              const own = /\.github\/workflows\/([^@/]+)@/.exec(process.env.GITHUB_WORKFLOW_REF || '');
+              if (!own) {
+                core.warning('Merge-ready PRs are still waiting but the own workflow file is unknown, so no next run was started.');
+              } else {
+                try {
+                  await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: own[1], ref: defaultBranch });
+                  core.info(`Merge-ready PRs are still waiting. Started ${own[1]} again.`);
+                } catch (e) {
+                  core.warning(`Could not start the next run: ${e.message}`);
+                }
+              }
+            }
+            // END merge-gate
