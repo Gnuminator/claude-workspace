@@ -61,6 +61,10 @@ on:
         type: string
         default: |
           merge bot
+      informational-checks:
+        description: One per line. Check runs with exactly this name (any case; the part after the last " / " also counts) are informational. A red or running one does not stop the merge. They are never the only CI, so a PR with no other check still waits. Each line may hold only letters, digits, spaces and . _ / -; any other line makes the bot refuse every PR (fail closed). Empty to skip (decision 0010)
+        type: string
+        default: ''
       post-merge-workflow:
         description: Workflow file to start on the default branch after a merge (merges made with GITHUB_TOKEN do not trigger push workflows by themselves). Empty to skip
         type: string
@@ -110,6 +114,7 @@ jobs:
           MB_PIN_DIR: ${{ inputs.pin-dir }}
           MB_MERGE_METHOD: ${{ inputs.merge-method }}
           MB_IGNORE_CHECKS: ${{ inputs.ignore-checks }}
+          MB_INFORMATIONAL_CHECKS: ${{ inputs.informational-checks }}
           MB_POST_WORKFLOW: ${{ inputs.post-merge-workflow }}
           MB_ALLOW_BEHIND: ${{ inputs.allow-behind-without-overlap }}
           MB_FREEZE_RED: ${{ inputs.freeze-when-main-red }}
@@ -126,6 +131,15 @@ jobs:
             const protectedPaths = lines(process.env.MB_PROTECTED_PATHS);
             const protectedDeletePaths = lines(process.env.MB_PROTECTED_DELETE_PATHS);
             const ignoreChecks = lines(process.env.MB_IGNORE_CHECKS).map((x) => x.toLowerCase());
+            // Decision 0010: informational checks (exact names) may be red without stopping a merge. Fail closed on odd lines.
+            const informationalRaw = lines(process.env.MB_INFORMATIONAL_CHECKS);
+            const informationalBad = informationalRaw.filter((x) => !/^[A-Za-z0-9 ._\/-]{1,100}$/.test(x) || /^[ ._\/-]+$/.test(x));
+            const informational = informationalRaw.map((x) => x.toLowerCase());
+            const isInformational = (name) => {
+              const n = String(name).toLowerCase();
+              const tail = n.includes(' / ') ? n.slice(n.lastIndexOf(' / ') + 3) : n;
+              return informational.some((i) => i === n || i === tail);
+            };
             const mergeMethod = (process.env.MB_MERGE_METHOD || 'merge').trim();
             const postWorkflow = (process.env.MB_POST_WORKFLOW || '').trim();
             const dryRun = process.env.MB_DRY_RUN === 'true';
@@ -410,10 +424,12 @@ jobs:
               const latest = new Map();
               for (const r of runs) {
                 if (ignoreChecks.some((i) => r.name.toLowerCase().includes(i))) continue;
+                if (isInformational(r.name)) continue;
                 const prev = latest.get(r.name);
                 if (!prev || r.id > prev.id) latest.set(r.name, r);
               }
               const checks = [...latest.values()];
+              if (informationalBad.length) stop.push('The caller\'s `informational-checks` input has a line the bot does not accept, so it refuses every PR until the owner fixes it.');
               // A job that waits on another job may have no check run yet, so also look at the workflow runs.
               const wfRuns = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, head_sha: sha, per_page: 100 });
               const wfRunning = wfRuns.filter((w) => w.status !== 'completed' && !ignoreChecks.some((i) => String(w.name).toLowerCase().includes(i)));
