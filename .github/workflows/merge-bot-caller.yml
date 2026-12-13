@@ -25,7 +25,7 @@ jobs:
       github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, 'Review by ')) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success')
-    uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@7d80eb8b58e8b100a3bf68501e56649a69ac5c79  # claude-workspace initial public commit (fresh history, 2026-12-10); bump deliberately, in its own PR
+    uses: Gnuminator/claude-workspace/.github/workflows/merge-bot.yml@688f4886fa704c05e68df0498afd707219757ec0  # claude-workspace PR 7 as of 2026-12-13 (decisions 0009 to 0013: rv_ reviewer ids, exact id shape); bump deliberately, in its own PR
     with:
       # The repo allows squash merges only, so the bot must squash.
       merge-method: squash
