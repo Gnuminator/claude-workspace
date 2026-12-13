@@ -18,7 +18,11 @@ For a batchable PR the bot:
 - does not start a main run after the merge, and does not wait for one,
 - starts ONE main run at the end of its run if it merged any batchable PR (a non-batchable merge in the same run starts its own run, which also covers the earlier ones).
 
-Safety cap: before merging a batchable PR the bot counts the commits on the default branch since the head of the latest green main run. If that is `batch-max` or more, or cannot be told (no green run, no head sha, read error), the PR waits. Hand merges and other merges count too, so at most `batch-max` merges can sit on main with no green run behind them.
+Safety cap: before merging any PR (when `batch-paths` is set) the bot counts the commits on the default branch since the head of the latest green main run. A record-only PR waits at `batch-max` or more. Every other PR waits at 1 or more, so a non-record PR never lands on top of unchecked batch merges. If the count cannot be told (no green run, no head sha, read error), everything waits. Hand merges count too. The count is in commits: with `merge-method: squash` one PR is one commit, with `merge` it is the PR's commits plus a merge commit, so the cap is stricter than "5 PRs". The `fixes-main` bypass label skips the cap, as it skips the freeze.
+
+Getting unstuck (a waiting PR must never depend on luck):
+- A run started with the bot's own token does not wake the bot when it ends. So when a PR waits on the cap, the bot run starts a main run if none is going (also when the batch run was cancelled), waits for it as the one-merge path always did, and then starts its own next run. Green or still going leads to another look. Red or cancelled stops: a red main freezes merges until fixed, a cancelled run is restarted at the next wake-up (the 3 hourly schedule at the latest).
+- The wait is skipped when the run has already used about 10 minutes of its 15 minute job limit, then the schedule is the backstop. A PR that waits only for the owner (a guardrail path) never makes the bot wait.
 
 ## What stays protected
 

@@ -327,6 +327,19 @@ jobs:
                 return null;
               }
             }
+            // Decision 0014: the run id to pass to waitForMainRun so that a run that is already going counts as fresh too.
+            async function baselineBeforeNextRun() {
+              try {
+                const res = await github.rest.actions.listWorkflowRuns({ owner, repo, workflow_id: postWorkflow, branch: defaultBranch, per_page: 10 });
+                const runs = res.data.workflow_runs || [];
+                const going = runs.filter((w) => w.status && w.status !== 'completed').map(runId);
+                if (going.length) return Math.min(...going) - 1;
+                return Math.max(0, ...runs.map(runId));
+              } catch (e) {
+                core.warning(`Could not read the main branch runs: ${e.message}`);
+                return null;
+              }
+            }
             async function waitForMainRun(baseline) {
               const start = Date.now();
               while (Date.now() - start < WAIT_MAX_MS) {
@@ -541,14 +554,18 @@ jobs:
               const mainNow = await mainState();
               // Decision 0014: a record-only PR (every changed file under batch-paths) does not wait for a main run that is
               // still going, but only while fewer than batchMax merges are uncovered by a green run. Red main still waits.
-              const batchable = freezeRed && !!postWorkflow && batchPaths.length > 0 && names.length > 0
+              // With batch-paths set, every other PR waits until no merge is uncovered (limit 1), so a non-record PR never lands
+              // on top of unchecked batch merges. The bypass label (fixes-main) skips this check as it skips the freeze.
+              const batchOn = freezeRed && !!postWorkflow && batchPaths.length > 0;
+              const batchable = batchOn && names.length > 0
                 && names.every((f) => batchPaths.some((p) => (p.endsWith('/') ? f.startsWith(p) : f === p)));
               let capHit = false;
-              if (batchable && !have.includes(bypassLabel)) {
+              if (batchOn && !have.includes(bypassLabel)) {
                 const open = await unverifiedOnMain();
-                if (open >= batchMax) {
+                const limit = batchable ? batchMax : 1;
+                if (open >= limit) {
                   capHit = true;
-                  wait.push(`${Number.isFinite(open) ? open : 'Some'} merge(s) on \`${defaultBranch}\` are not yet covered by a green \`${postWorkflow}\` run (the batch limit is ${batchMax}). Merges resume when one has finished green.`);
+                  wait.push(`${Number.isFinite(open) ? open : 'Some'} commit(s) on \`${defaultBranch}\` are not yet covered by a green \`${postWorkflow}\` run (limit ${limit}${batchable ? ', the batch limit' : ', because this PR is not record-only'}). Merges resume when a run has finished green.`);
                 }
               }
               if (!have.includes(bypassLabel)) {
@@ -565,7 +582,7 @@ jobs:
               if (pr.mergeable === false) stop.push('GitHub reports merge conflicts.');
               else if (pr.mergeable === null) wait.push('GitHub has not yet worked out whether this merges cleanly.');
 
-              return { pr, sha, stop, wait, reviewer: state && state.ok ? state.name : null, comments, names, behindNote: branch.note || '', batchable: batchable && !capHit };
+              return { pr, sha, stop, wait, reviewer: state && state.ok ? state.name : null, comments, names, behindNote: branch.note || '', batchable: batchable && !capHit, capHit };
             }
 
             async function say(n, comments, body) {
@@ -588,6 +605,7 @@ jobs:
             // (the pause then lifts when someone fixes main) or a main run that could not be started.
             let mergedNow = 0;
             let startAgain = false;
+            let capBlocked = false; // a PR waited because merges on the default branch are not covered by a green run (decision 0014)
             let batchPending = false; // batched merges made in this run that no main run has been started for yet
             for (const [idx, cand] of candidates.entries()) {
               if (freezeRed && postWorkflow && Date.now() - T0 > BUDGET_MS) {
@@ -598,6 +616,7 @@ jobs:
               const n = cand.number;
               const r = await evaluate(n);
               const problems = [...r.stop, ...r.wait];
+              if (r.capHit && r.stop.length === 0) capBlocked = true; // a PR the owner must merge anyway does not make the bot wait
               if (problems.length > 0) {
                 core.info(`#${n}: not merging. ${problems.join(' | ')}`);
                 await say(n, r.comments, `Not merged yet (checked at \`${r.sha}\`):\n${problems.map((p) => '- ' + p).join('\n')}\n\nThe merge bot checks again on every new review comment, finished CI run, or when the \`${label}\` label is added again.`);
@@ -681,15 +700,45 @@ jobs:
                 }
               }
             }
-            // Decision 0014: one main run for the whole batch. Not waited for here: the next run sees it as still going, and
-            // a red result freezes merges as before. If it cannot be started, the uncovered merges stay counted, so the
-            // cap stops further batched merges until someone runs main CI by hand.
-            if (batchPending && !dryRun && postWorkflow) {
-              try {
-                await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: postWorkflow, ref: defaultBranch });
-                core.info(`Started ${postWorkflow} on ${defaultBranch} once for the batch.`);
-              } catch (e) {
-                core.warning(`Could not start ${postWorkflow} for the batch: ${e.message}`);
+            // Decision 0014: one main run for the whole batch.
+            // A run started with the bot's own token does not wake the caller when it ends, so when a PR is waiting on the
+            // cap, this run waits for that main run itself (as the one-merge path does), then starts its own next run
+            // (startAgain) so the waiting PRs are looked at again. The cap-hit case also starts a main run when none is
+            // going and none was started for the batch (for example the batch run was cancelled), so the cap cannot stick.
+            const mayWaitForMain = () => Date.now() - T0 + WAIT_MAX_MS < 14 * 60000; // stay inside the 15 minute job limit
+            let batchBaseline = null;
+            if ((batchPending || capBlocked) && !dryRun && postWorkflow && freezeRed) {
+              batchBaseline = capBlocked ? await baselineBeforeNextRun() : null;
+              let started = false;
+              if (batchPending) {
+                try {
+                  await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: postWorkflow, ref: defaultBranch });
+                  started = true;
+                  core.info(`Started ${postWorkflow} on ${defaultBranch} once for the batch.`);
+                } catch (e) {
+                  core.warning(`Could not start ${postWorkflow} for the batch: ${e.message}`);
+                }
+              } else {
+                const st = await mainState();
+                if (!st.running && !st.red) {
+                  try {
+                    await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: postWorkflow, ref: defaultBranch });
+                    started = true;
+                    core.info(`PRs wait on uncovered merges and no main run was going. Started ${postWorkflow} on ${defaultBranch}.`);
+                  } catch (e) {
+                    core.warning(`Could not start ${postWorkflow}: ${e.message}`);
+                  }
+                }
+              }
+              if (capBlocked && batchBaseline !== null && mayWaitForMain()) {
+                const st = await mainState();
+                if (started || st.running) {
+                  const verdict = await waitForMainRun(batchBaseline);
+                  core.info(`Main checks for the uncovered merges: ${verdict}.`);
+                  // green: the waiting PRs can go now. timeout: still going, look again. red or cancelled: stop here,
+                  // a red main freezes merges until fixed, a cancelled run is restarted by the next wake-up (schedule at the latest).
+                  if (verdict === 'green' || verdict === 'timeout') startAgain = true;
+                }
               }
             }
             if (startAgain && !dryRun) {

@@ -99,6 +99,7 @@ async function exec(s) {
         merge: async (p) => {
           if (s.mergeRefused) throw new Error(s.mergeRefused);
           s.merged.push(p);
+          s.uncovered = (s.uncovered ?? 0) + 1; // each merge is one more commit that no green main run covers yet
           return { data: { merged: true } };
         },
       },
@@ -1079,13 +1080,84 @@ test('batch: at the limit of uncovered merges a record-only PR waits', async () 
   await exec(s);
   assert.equal(s.merged.length, 0);
   assert.equal(s.dispatched.length, 0);
-  assert.match(s.posted[0], /batch limit is 5/);
+  assert.match(s.posted[0], /limit 5, the batch limit/);
 });
 
-test('batch: one below the limit still merges', async () => {
+test('batch: one below the limit merges one PR, and the next one hits the limit', async () => {
   const s = threePrs({ uncovered: 4 });
   await exec(s);
-  assert.equal(s.merged.length, 3);
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7]);
+});
+
+test('batch: the limit is counted across merges in one run', async () => {
+  const s = threePrs({ uncovered: 3 });
+  await exec(s);
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 8], 'two merges bring the count to the limit of 5');
+});
+
+test('batch: at the limit with no main run going, the bot starts one, waits for it, then starts its own next run', async () => {
+  const s = threePrs({ uncovered: 5, mainRuns: [GREEN_AT_C] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+  assert.equal(s.dispatched.length, 1, 'a main run is started so the limit cannot stick');
+  assert.equal(s.selfDispatched.length, 1, 'the run that finished green wakes the waiting PRs through a new bot run');
+});
+
+test('batch: at the limit with a main run going, the bot starts none of its own and waits for the one going', async () => {
+  const s = threePrs({ uncovered: 5 });
+  await exec(s);
+  assert.equal(s.dispatched.length, 0);
+  assert.equal(s.selfDispatched.length, 1, 'the run is still going at the limit of the wait, so look again');
+});
+
+test('batch: a cancelled main run at the limit does not start a loop of bot runs', async () => {
+  const s = threePrs({ uncovered: 5, mainRuns: [GREEN_AT_C], newRunConclusion: 'cancelled' });
+  await exec(s);
+  assert.equal(s.dispatched.length, 1);
+  assert.equal(s.selfDispatched.length, 0);
+});
+
+test('batch: a red main run at the limit stops the run, and a red main starts no new main run', async () => {
+  const red = threePrs({ uncovered: 5, mainRuns: [GREEN_AT_C], newRunConclusion: 'failure' });
+  await exec(red);
+  assert.equal(red.selfDispatched.length, 0);
+  const alreadyRed = threePrs({ uncovered: 5, mainRuns: [{ id: 5, status: 'completed', conclusion: 'failure', head_sha: 'e'.repeat(40) }, GREEN_AT_C] });
+  await exec(alreadyRed);
+  assert.equal(alreadyRed.dispatched.length, 0);
+  assert.equal(alreadyRed.selfDispatched.length, 0);
+});
+
+test('batch: a batch and a PR waiting on the limit start one main run, and the bot waits for it', async () => {
+  const s = threePrs({ uncovered: 3, mainRuns: [GREEN_AT_C] });
+  await exec(s);
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 8]);
+  assert.equal(s.dispatched.length, 1, 'one main run for the batch');
+  assert.equal(s.selfDispatched.length, 1);
+});
+
+test('batch: a PR that waits only for the owner never makes the bot wait or start a main run', async () => {
+  const s = threePrs({ uncovered: 5, mainRuns: [GREEN_AT_C], files: [{ filename: '.github/workflows/x.yml' }] });
+  await exec(s);
+  assert.equal(s.dispatched.length, 0);
+  assert.equal(s.selfDispatched.length, 0);
+});
+
+test('batch: a PR that is not record-only waits while any merge is uncovered, and merges when none is', async () => {
+  const waits = threePrs({ uncovered: 1, mainRuns: [GREEN_AT_C], files: [{ filename: 'docs/foo.md' }] });
+  await exec(waits);
+  assert.equal(waits.merged.length, 0);
+  assert.match(waits.posted[0], /not record-only/);
+  const goes = threePrs({ uncovered: 0, mainRuns: [GREEN_AT_C], files: [{ filename: 'docs/foo.md' }] });
+  goes.prs = [goes.pr];
+  await exec(goes);
+  assert.equal(goes.merged.length, 1);
+});
+
+test('batch: the fixes-main label skips the limit as it skips the freeze', async () => {
+  const s = threePrs({ uncovered: 9, mainRuns: [GREEN_AT_C] });
+  s.prs = [{ ...s.pr, labels: [{ name: 'ready-to-merge' }, { name: 'fixes-main' }] }];
+  await exec(s);
+  assert.equal(s.merged.length, 1);
 });
 
 test('batch: the limit comes from batch-max, and a bad value means 1', async () => {
@@ -1163,13 +1235,14 @@ test('batch: without the freeze the batch settings do nothing and each merge is 
   assert.equal(s.dispatched.length, 3, 'one main run per merge, the old way');
 });
 
-test('batch: a non-record merge in the same run waits for its own main run, which also covers the batch', async () => {
+test('batch: a non-record PR never lands on top of uncovered batch merges, it waits for the batch main run', async () => {
   const s = threePrs({ mainRuns: [GREEN_AT_C] });
-  s.prs[1] = { ...s.pr, number: 8 };
   s.filesByPr = { 8: [{ filename: 'docs/foo.md' }] };
   await exec(s);
-  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 8, 9]);
-  assert.equal(s.dispatched.length, 2, 'one for PR 8 (which also covers PR 7), one for the batched PR 9 after it');
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 9], 'PR 8 is not record-only and waits');
+  assert.equal(s.dispatched.length, 1, 'one main run for the batch');
+  assert.equal(s.selfDispatched.length, 1, 'PR 8 waits on that run, so the bot looks again after it');
+  assert.match(s.posted.find((b) => /not record-only/.test(b)), /limit 1/);
 });
 
 test('batch: a main run that cannot be started leaves the merges in place and logs it', async () => {
