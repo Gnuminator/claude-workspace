@@ -67,12 +67,18 @@ async function exec(s) {
           if (v instanceof Error) throw v;
           return { data: { type: 'file', encoding: 'base64', content: Buffer.from(v, 'utf8').toString('base64') } };
         },
+        // One commit on main, read alone. s.commitFiles maps a commit sha to its files; a page is 100 files.
+        getCommit: async (p) => {
+          const all = (s.commitFiles || {})[p.ref];
+          if (!all) throw new Error('no such commit');
+          return { data: { files: all.slice((p.page - 1) * 100, p.page * 100) } };
+        },
         compareCommitsWithBasehead: async (p) => {
           if (p.basehead === `${SHA}...main`) {
             // The real API pages the commits, not the files: files come back whole on the first request, at most
             // 300, and a later page has no files at all. A caller that asks for a page gets none, like the real one.
             assert.equal(p.page, undefined, 'files are read from the first response only');
-            return { data: { files: s.mainFiles.slice(0, 300) } };
+            return { data: { files: s.mainFiles.slice(0, 300), commits: s.mainCommits || [], ahead_by: (s.mainCommits || []).length + (s.mainCommitsCut || 0) } };
           }
           assert.match(p.basehead, new RegExp(`^[a-z]+\\.\\.\\.${SHA}$`));
           s.behindCalls = (s.behindCalls || 0) + 1;
@@ -243,7 +249,7 @@ test('a reviewer name without a full session id is refused', async () => {
       comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }],
     }));
     assert.equal(s.merged.length, 0, name);
-    assert.match(s.posted[0], /no full reviewer id/, name);
+    assert.match(s.posted[0], /no valid reviewer id/, name);
   }
 });
 
@@ -491,6 +497,64 @@ test('300 or more files changed on main counts as behind, because the API cuts t
   assert.match(s.posted[0], /too many to check/);
   const over = await exec(scenario({ behind_by: 5, mainFiles: many(450), env: BEHIND_OK }));
   assert.equal(over.merged.length, 0, 'a list the API cut to 300 is still too many');
+});
+
+// Decision 0012: with 300 or more files on main, the bot reads each commit on its own instead of giving up.
+const fileList = (prefix, n) => Array.from({ length: n }, (_, i) => ({ filename: `${prefix}/${i}.json` }));
+function bigMain(over = {}) {
+  const c = (id) => ({ sha: id.repeat(40).slice(0, 40), parents: [{}] });
+  const commits = [c('1'), c('2'), c('3')];
+  const commitFiles = { [commits[0].sha]: fileList('content/kb/a', 150), [commits[1].sha]: fileList('content/kb/b', 150), [commits[2].sha]: fileList('content/kb/c', 40) };
+  return scenario({ behind_by: 3, mainFiles: fileList('content/kb/a', 340), mainCommits: commits, commitFiles, env: BEHIND_OK, ...over });
+}
+
+test('300 or more files on main without overlap is merged by reading each commit', async () => {
+  const s = await exec(bigMain());
+  assert.equal(s.merged.length, 1);
+  assert.match(s.posted.at(-1), /3 commit\(s\) behind/);
+});
+
+test('300 or more files on main with an overlap found in a later page of one commit is not merged', async () => {
+  const s = bigMain();
+  s.commitFiles[Object.keys(s.commitFiles)[0]][149] = { filename: 'docs/foo.md' };
+  const r = await exec(s);
+  assert.equal(r.merged.length, 0);
+  assert.match(r.posted[0], /`docs\/foo.md` changed on both/);
+});
+
+test('300 or more files on main with a guardrail path among them is not merged', async () => {
+  const s = bigMain();
+  s.commitFiles[Object.keys(s.commitFiles)[2]][0] = { filename: '.github/workflows/ci.yml' };
+  const r = await exec(s);
+  assert.equal(r.merged.length, 0);
+  assert.match(r.posted[0], /guardrail path/);
+});
+
+test('a guardrail path changed on main stops a behind PR even in the small case', async () => {
+  const s = await exec(scenario({ behind_by: 1, mainFiles: [{ filename: 'CLAUDE.md' }], env: BEHIND_OK }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /guardrail path/);
+});
+
+test('300 or more files on main with more commits than were listed is not merged', async () => {
+  const r = await exec(bigMain({ mainCommitsCut: 5 }));
+  assert.equal(r.merged.length, 0);
+  assert.match(r.posted[0], /too many to check/);
+});
+
+test('300 or more files on main with a merge commit among the commits is not merged', async () => {
+  const s = bigMain();
+  s.mainCommits[1].parents = [{}, {}];
+  const r = await exec(s);
+  assert.equal(r.merged.length, 0);
+});
+
+test('300 or more files on main with a commit that cannot be read is not merged', async () => {
+  const s = bigMain();
+  delete s.commitFiles[Object.keys(s.commitFiles)[1]];
+  const r = await exec(s);
+  assert.equal(r.merged.length, 0);
+  assert.match(r.posted[0], /Could not list/);
 });
 
 test('299 files on main with no overlap is still checked and merged', async () => {
@@ -819,7 +883,33 @@ test('a too short or non hex rv_ token is not a reviewer id', async () => {
   for (const name of ['reviewer rv_abc123', 'reviewer rv_zzzzzzzzzzzzzzzzzzzzzzzz']) {
     const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }] }));
     assert.equal(s.merged.length, 0, name);
-    assert.match(s.posted[0], /no full reviewer id/, name);
+    assert.match(s.posted[0], /no valid reviewer id/, name);
+  }
+});
+
+// Decision 0006 update (Dec 13): reviewer id shape, and author ids hidden in the title, branch or commit names.
+test('a made-up session id of the wrong length (the m365 PR 46 case) is refused', async () => {
+  const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by x session_01Rv46HybReviewThread: pass at ${SHA}. Findings: none open.` }] }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /no valid reviewer id/);
+});
+
+test('an rv_ token with fewer than 24 hex digits is refused', async () => {
+  const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by x rv_ab12cd34ef56ab12cd34ef5: pass at ${SHA}. Findings: none open.` }] }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /no valid reviewer id/);
+});
+
+test('a reviewer id found in the PR title, branch name or a commit author name is a self review', async () => {
+  for (const where of ['title', 'branch', 'author', 'committer']) {
+    const s = scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by reviewer ${RV}: pass at ${SHA}. Findings: none open.` }] });
+    if (where === 'title') s.pr.title = `Fix ${RV}`;
+    if (where === 'branch') s.pr.head.ref = `claude/${RV}`;
+    if (where === 'author') s.commits[0].commit.author = { name: RV };
+    if (where === 'committer') s.commits[0].commit.committer = { name: RV };
+    await exec(s);
+    assert.equal(s.merged.length, 0, where);
+    assert.match(s.posted[0], /matches the session that wrote this PR/, where);
   }
 });
 

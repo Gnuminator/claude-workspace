@@ -155,12 +155,19 @@ jobs:
             // Decision 0009: a thread session cannot reliably see an id of its own that differs from the author's, so a
             // reviewer may instead sign with a token it makes up itself: "rv_" plus 20 or more lowercase hex digits
             // (for example `rv_$(openssl rand -hex 12)`). Either kind must not appear anywhere in the PR text or commits.
-            const REVIEWER_ID = /(?<![0-9a-z])(?:session_[0-9a-z]{20,}|rv_[0-9a-f]{20,})/g;
-            const OK_CONCLUSIONS = ['success', 'skipped', 'neutral'];
+            // Decision 0006 (Dec 13 update): a reviewer id must have the exact shape of a real one. A real session id is
+            // "session_01" plus 22 letters and digits (Assumption: all real ids look like this), and a self-made token is
+            // "rv_" plus 24 or more hex digits. A made-up id of the wrong length, such as the one accepted on m365 PR 46,
+            // no longer counts. Shape is all this can check; a well formed made-up id still gets through.
+            const REVIEWER_ID = /(?<![0-9a-z])(?:session_01[0-9a-z]{22}(?![0-9a-z])|rv_[0-9a-f]{24,}(?![0-9a-z]))/g;
+            const LOOSE_ID = /(?<![0-9a-z])(?:session_[0-9a-z]{20,}|rv_[0-9a-f]{20,})/g;
+            const OK_CONCLUSIONS =['success', 'skipped', 'neutral'];
             const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
             const clean = (s) => String(s).replace(/[`\r\n]/g, ' ').trim();
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
             const pinDir = (process.env.MB_PIN_DIR || '').trim();
+            // Decision 0012: most commits on the default branch the bot will read one by one when the cumulative list is cut at 300 files.
+            const MAX_BASE_COMMITS = 100;
 
             // BEGIN pin-rule
             // Decision 0009. A change under the pin folder needs the owner unless it only ADDS paths to the pathScope
@@ -248,7 +255,13 @@ jobs:
             async function reviewVerdict(n, pr, comments) {
               // Session ids of whoever wrote the PR, read from the PR text and commit messages.
               const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n, per_page: 100 });
-              const text = [pr.body || '', ...commits.map((c) => c.commit.message)].join('\n');
+              // Decision 0006 (Dec 13 update): also read the title, the branch name and the commit author and committer
+              // names, so an author id placed there cannot hide from the comparison.
+              const text = [
+                pr.body || '', pr.title || '', (pr.head && pr.head.ref) || '',
+                ...commits.map((c) => c.commit.message),
+                ...commits.flatMap((c) => [c.commit.author && c.commit.author.name, c.commit.committer && c.commit.committer.name]),
+              ].filter(Boolean).join('\n');
               const authorIds = [...new Set(text.match(/(session|cmsg|rv)_[0-9A-Za-z]+/g) || [])].map((x) => x.toLowerCase());
               // A PR that names no author session at all cannot be checked for independence, so it fails closed.
               // A stray word like "session_id" does not count: it must be a full session id.
@@ -266,8 +279,10 @@ jobs:
                     const name = pass[1];
                     const lower = name.toLowerCase();
                     const reviewerIds = lower.match(REVIEWER_ID) || [];
+                    // The self review test stays loose (20 or more characters), so a cut-down copy of an author id is still caught.
+                    const looseIds = lower.match(LOOSE_ID) || [];
                     // Same session if the ids are equal, or one is a cut-down copy of the other.
-                    const sameAsAuthor = authorIds.some((id) => lower.includes(id) || reviewerIds.some((r) => r.startsWith(id) || id.startsWith(r)));
+                    const sameAsAuthor = authorIds.some((id) => lower.includes(id) || looseIds.some((r) => r.startsWith(id) || id.startsWith(r)));
                     if (sameAsAuthor) selfSeen = name;
                     else if (reviewerIds.length === 0) badName = name;
                     else state = { ok: true, name };
@@ -332,15 +347,38 @@ jobs:
               if (!allowBehind) return { stop: strict };
               const onBase = [];
               try {
-                // One request only: the compare API pages the commits, not the files, and returns at most 300
-                // files with no sign that it cut the list. So 300 files or more means "cannot tell".
-                const res = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${sha}...${pr.base.ref}` });
+                // The compare API pages the commits, not the files, and returns at most 300 files with no sign
+                // that it cut the list. So 300 files or more means the cumulative list cannot be trusted. Then
+                // (decision 0012) each commit that landed on the default branch is read on its own: a squash
+                // merge commit is small, so the full list is rebuilt from the per-commit lists. If that is too
+                // big or fails, it still counts as behind.
+                const res = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${sha}...${pr.base.ref}`, per_page: 100 });
                 const files = res.data.files || [];
-                if (files.length >= 300) return { stop: `${strict} (300 or more files changed on \`${pr.base.ref}\` since this branch started, too many to check for overlap.)` };
-                onBase.push(...files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)));
+                if (files.length >= 300) {
+                  const commits = res.data.commits || [];
+                  if (commits.length === 0 || commits.length > MAX_BASE_COMMITS || commits.length < (res.data.ahead_by || 0)) {
+                    return { stop: `${strict} (300 or more files changed on \`${pr.base.ref}\` since this branch started, and the commits could not all be read one by one, too many to check for overlap.)` };
+                  }
+                  for (const c of commits) {
+                    if (c.parents && c.parents.length > 1) return { stop: `${strict} (A merge commit on \`${pr.base.ref}\` cannot be read file by file, so overlap cannot be checked.)` };
+                    for (let page = 1; ; page++) {
+                      const one = await github.rest.repos.getCommit({ owner, repo, ref: c.sha, per_page: 100, page });
+                      const fs = one.data.files || [];
+                      onBase.push(...fs.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)));
+                      if (fs.length < 100) break;
+                      if (page >= 10) return { stop: `${strict} (One commit on \`${pr.base.ref}\` changed 1,000 files or more, too many to check for overlap.)` };
+                    }
+                  }
+                } else {
+                  onBase.push(...files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)));
+                }
               } catch (e) {
                 return { stop: `${strict} (Could not list the files changed on \`${pr.base.ref}\`: ${clean(e.message)}.)` };
               }
+              // A change to a guardrail path on the default branch can change what the PR's green checks mean (a new
+              // validator or schema the PR never ran against). The PR must be updated and checked again then.
+              const guard = onBase.find((f) => protectedPaths.some((p) => (p.endsWith('/') ? f.startsWith(p) : f === p)));
+              if (guard) return { stop: `The branch is ${behind} commit(s) behind \`${pr.base.ref}\`, and \`${clean(guard)}\`, a guardrail path, changed there since it started. Update it, then the review must be repeated for the new sha.` };
               const mine = new Set(names);
               const hit = onBase.find((f) => mine.has(f));
               if (hit) return { stop: `The branch is ${behind} commit(s) behind \`${pr.base.ref}\`, and \`${clean(hit)}\` changed on both. Update it, then the review must be repeated for the new sha.` };
@@ -458,7 +496,7 @@ jobs:
               } else if (selfSeen) {
                 stop.push(`The only passing review at \`${sha}\` is by \`${clean(selfSeen)}\`, a name that matches the session that wrote this PR. A different session must review.`);
               } else if (badName) {
-                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no full reviewer id (\`session_\` plus at least 20 letters and digits, or \`rv_\` plus at least 20 hex digits that the reviewer made up). The reviewer must put such an id in the name.`);
+                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no valid reviewer id (a full \`session_01...\` id of 24 characters after \`session_\`, or \`rv_\` plus at least 24 hex digits that the reviewer made up). The reviewer must put such an id in the name.`);
               } else {
                 wait.push(`No \`Review by <name>: pass at ${sha}. Findings: none open.\` comment yet. A review of an older commit does not count.`);
               }
