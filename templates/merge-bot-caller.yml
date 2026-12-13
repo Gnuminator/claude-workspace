@@ -41,6 +41,9 @@ jobs:
     # Both new switches are off by default. To use them, set `allow-behind-without-overlap: true` and
     # `freeze-when-main-red: true` here. The workflow_run line in `if:` above already wakes the bot on a green push
     # run on the default branch, which a freeze needs in order to lift (change `head_branch` if yours is not main).
+    # batch-paths and batch-max (decision 0014): with freeze-when-main-red on, a PR whose files are all under batch-paths
+    # (record folders, never guardrail folders) does not wait for the main run after each merge. One main run starts per
+    # batch, and at most batch-max (default 5) merges may sit on main with no green run behind them.
     # Setting protected-paths replaces the default list, so repeat the defaults you still want.
     # The default (since 3 Dec 2026) is the folders `.github/workflows/`, `.github/actions/` and `.claude/`: protect
     # whole folders, because a new workflow file gets a write token and could switch the bot off. Add the other

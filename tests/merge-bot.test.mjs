@@ -74,6 +74,11 @@ async function exec(s) {
           return { data: { files: all.slice((p.page - 1) * 100, p.page * 100) } };
         },
         compareCommitsWithBasehead: async (p) => {
+          // Decision 0014: merges on main that no green main run covers yet, counted from the head of the latest green run.
+          if (/^c{40}\.\.\.main$/.test(p.basehead)) {
+            if (s.uncoveredFails) throw new Error(s.uncoveredFails);
+            return { data: { ahead_by: s.uncovered ?? 0 } };
+          }
           if (p.basehead === `${SHA}...main`) {
             // The real API pages the commits, not the files: files come back whole on the first request, at most
             // 300, and a later page has no files at all. A caller that asks for a page gets none, like the real one.
@@ -89,7 +94,7 @@ async function exec(s) {
       pulls: {
         list: wrap(s.prs || [s.pr]),
         get: async (p) => ({ data: (s.prs || [s.pr]).find((x) => x.number === p.pull_number) }),
-        listFiles: wrap(s.files),
+        listFiles: async (p) => ({ data: (s.filesByPr || {})[p.pull_number] || s.files }),
         listCommits: wrap(s.commits),
         merge: async (p) => {
           if (s.mergeRefused) throw new Error(s.mergeRefused);
@@ -1041,4 +1046,148 @@ test('end to end: a rename out of the pin folder is refused', async () => {
 test('end to end: without pin-dir set, the bot behaves as before', async () => {
   const s = await exec(scenario({ files: [{ filename: DIR + 'docs-aaaa.json', status: 'modified' }] }));
   assert.equal(s.merged.length, 1);
+});
+
+// Decision 0014: batch merging of record-only PRs.
+const GREEN_AT_C = { id: 4, status: 'completed', conclusion: 'success', head_sha: 'c'.repeat(40) };
+const RUNNING = { id: 6, status: 'in_progress', conclusion: null, head_sha: 'd'.repeat(40) };
+const BATCH_ENV = { MB_FREEZE_RED: 'true', MB_BATCH_PATHS: 'content/kb/knowledge/\ncontent/kb/pins/' };
+const RECORD_FILES = [{ filename: 'content/kb/knowledge/a.json' }];
+function threePrs(over = {}) {
+  const s = scenario({ files: RECORD_FILES, mainRuns: [RUNNING, GREEN_AT_C], env: BATCH_ENV, ...over });
+  s.prs = [s.pr, { ...s.pr, number: 8 }, { ...s.pr, number: 9 }];
+  return s;
+}
+
+test('batch: record-only PRs merge back to back while a main run is going, and one main run starts after the batch', async () => {
+  const s = threePrs();
+  await exec(s);
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 8, 9]);
+  assert.equal(s.dispatched.length, 1, 'one main run for the whole batch, not one per merge');
+  assert.match(s.posted[0], /once after this run's merges/);
+});
+
+test('batch: with no main run going the batch still starts only one main run', async () => {
+  const s = threePrs({ mainRuns: [GREEN_AT_C] });
+  await exec(s);
+  assert.equal(s.merged.length, 3);
+  assert.equal(s.dispatched.length, 1);
+});
+
+test('batch: at the limit of uncovered merges a record-only PR waits', async () => {
+  const s = threePrs({ uncovered: 5 });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+  assert.equal(s.dispatched.length, 0);
+  assert.match(s.posted[0], /batch limit is 5/);
+});
+
+test('batch: one below the limit still merges', async () => {
+  const s = threePrs({ uncovered: 4 });
+  await exec(s);
+  assert.equal(s.merged.length, 3);
+});
+
+test('batch: the limit comes from batch-max, and a bad value means 1', async () => {
+  const two = threePrs({ uncovered: 2, env: { ...BATCH_ENV, MB_BATCH_MAX: '2' } });
+  await exec(two);
+  assert.equal(two.merged.length, 0);
+  for (const bad of ['0', 'abc', '2.5', '99', '-1']) {
+    const s = threePrs({ uncovered: 1, env: { ...BATCH_ENV, MB_BATCH_MAX: bad } });
+    await exec(s);
+    assert.equal(s.merged.length, 0, `batch-max ${bad} is treated as 1`);
+  }
+});
+
+test('batch: no green main run to count from means wait (fail closed)', async () => {
+  const s = threePrs({ mainRuns: [RUNNING] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: a green run without a head sha cannot be counted from, so wait', async () => {
+  const s = threePrs({ mainRuns: [RUNNING, { id: 4, status: 'completed', conclusion: 'success' }] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: an unreadable count means wait', async () => {
+  const s = threePrs({ uncoveredFails: 'boom' });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: a red latest finished main run still freezes record-only PRs', async () => {
+  const s = threePrs({ mainRuns: [RUNNING, { id: 5, status: 'completed', conclusion: 'failure', head_sha: 'e'.repeat(40) }, GREEN_AT_C] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: red main alone freezes record-only PRs when no run is going', async () => {
+  const s = threePrs({ mainRuns: [{ id: 5, status: 'completed', conclusion: 'failure', head_sha: 'e'.repeat(40) }, GREEN_AT_C] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: the fixes-main label still lets a PR through red main', async () => {
+  const s = threePrs({ mainRuns: [{ id: 5, status: 'completed', conclusion: 'failure', head_sha: 'e'.repeat(40) }, GREEN_AT_C] });
+  s.prs = [{ ...s.pr, labels: [{ name: 'ready-to-merge' }, { name: 'fixes-main' }] }];
+  await exec(s);
+  assert.equal(s.merged.length, 1);
+});
+
+test('batch: a PR that also changes a file outside batch-paths keeps the old wait', async () => {
+  const s = threePrs({ files: [...RECORD_FILES, { filename: 'scripts/tool.mjs' }] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /still going/);
+});
+
+test('batch: a path that only starts with a batch folder name is not under it', async () => {
+  const s = threePrs({ files: [{ filename: 'content/kb/knowledge-extra/a.json' }] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+});
+
+test('batch: without batch-paths nothing changes and a going main run still waits', async () => {
+  const s = threePrs({ env: { MB_FREEZE_RED: 'true' } });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /still going/);
+});
+
+test('batch: without the freeze the batch settings do nothing and each merge is as before', async () => {
+  const s = threePrs({ env: { MB_BATCH_PATHS: 'content/kb/knowledge/' } });
+  await exec(s);
+  assert.equal(s.merged.length, 3);
+  assert.equal(s.dispatched.length, 3, 'one main run per merge, the old way');
+});
+
+test('batch: a non-record merge in the same run waits for its own main run, which also covers the batch', async () => {
+  const s = threePrs({ mainRuns: [GREEN_AT_C] });
+  s.prs[1] = { ...s.pr, number: 8 };
+  s.filesByPr = { 8: [{ filename: 'docs/foo.md' }] };
+  await exec(s);
+  assert.deepEqual(s.merged.map((m) => m.pull_number), [7, 8, 9]);
+  assert.equal(s.dispatched.length, 2, 'one for PR 8 (which also covers PR 7), one for the batched PR 9 after it');
+});
+
+test('batch: a main run that cannot be started leaves the merges in place and logs it', async () => {
+  const s = threePrs({ dispatchRefused: 'nope' });
+  await exec(s);
+  assert.equal(s.merged.length, 3);
+  assert.equal(s.dispatched.length, 0);
+});
+
+test('batch: a dry run merges nothing and starts nothing', async () => {
+  const s = threePrs({ env: { ...BATCH_ENV, MB_DRY_RUN: 'true' } });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
+  assert.equal(s.dispatched.length, 0);
+});
+
+test('batch: the PR own checks still gate a record-only PR', async () => {
+  const s = threePrs({ checks: [{ id: 1, name: 'preflight / preflight', status: 'completed', conclusion: 'failure' }] });
+  await exec(s);
+  assert.equal(s.merged.length, 0);
 });
