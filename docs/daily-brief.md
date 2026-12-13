@@ -10,11 +10,10 @@ One scheduled task, "Daily brief", fires every day at 09:10 local time into the 
 
 | Section | Source |
 | --- | --- |
-| Warnings | Top of the newest status comment on the autopilot work plan issue (#593 in M365), and any audit warning in open PRs |
+| Warnings | Any audit warning in open PRs |
 | Decisions due | Open decision cards and asks in the project chat and threads that the owner has not answered |
 | Disagreements to revisit | `Revisit on:` lines in `docs/decisions/*.md` whose date or trigger is due |
 | New parked ideas | Rows added to the project's `docs/vision.md` parking lot since the last brief |
-| Overnight autopilot outcome | The "Overnight outcome" line of the newest status comment on the work plan issue (#593). Left out when the autopilot is off or that comment is older than 24 hours |
 | Merge check | Pull requests merged in the last 24 hours in each project repo, see "Merge check" below |
 
 ## Merge check
@@ -39,7 +38,7 @@ This is a detective check. It does not block anything. Not yet known: whether it
 
 ## One brief, not two
 
-The autopilot planner used to send its own morning brief (a comment on the control issue plus a push notification). That is replaced. The planner still writes its status comment on every run, with an "Overnight outcome" line, and the daily brief reads it. The planner no longer sends a separate brief. To read it: take the newest comment on #593 (the work plan issue; the control issue #99 was retired on 3 Dec 2026, see M365 decision 0019) whose body starts with the word "Status", and use its last line that starts with "Overnight outcome:". This is set in `docs/autopilot/planner.md` in m365 (merged in PR 276 on 3 Dec 2026).
+History, as of 13 Dec 2026: from 3 Dec the autopilot planner wrote a status comment on the work plan issue (#593) with an "Overnight outcome" line, and this brief read it. The autopilot has been off since 4 Dec 2026 and issue #593 no longer exists (M365 decision 0019 is retired), so the brief no longer reads any autopilot status. The planner never sends a separate brief.
 
 ## Rules
 
