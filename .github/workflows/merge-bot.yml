@@ -155,8 +155,13 @@ jobs:
             // Decision 0009: a thread session cannot reliably see an id of its own that differs from the author's, so a
             // reviewer may instead sign with a token it makes up itself: "rv_" plus 20 or more lowercase hex digits
             // (for example `rv_$(openssl rand -hex 12)`). Either kind must not appear anywhere in the PR text or commits.
-            const REVIEWER_ID = /(?<![0-9a-z])(?:session_[0-9a-z]{20,}|rv_[0-9a-f]{20,})/g;
-            const OK_CONCLUSIONS = ['success', 'skipped', 'neutral'];
+            // Decision 0006 (Dec 13 update): a reviewer id must have the exact shape of a real one. A real session id is
+            // "session_01" plus 22 letters and digits (Assumption: all real ids look like this), and a self-made token is
+            // "rv_" plus 24 or more hex digits. A made-up id of the wrong length, such as the one accepted on m365 PR 46,
+            // no longer counts. Shape is all this can check; a well formed made-up id still gets through.
+            const REVIEWER_ID = /(?<![0-9a-z])(?:session_01[0-9a-z]{22}(?![0-9a-z])|rv_[0-9a-f]{24,}(?![0-9a-z]))/g;
+            const LOOSE_ID = /(?<![0-9a-z])(?:session_[0-9a-z]{20,}|rv_[0-9a-f]{20,})/g;
+            const OK_CONCLUSIONS =['success', 'skipped', 'neutral'];
             const TRUSTED = ['OWNER', 'MEMBER', 'COLLABORATOR'];
             const clean = (s) => String(s).replace(/[`\r\n]/g, ' ').trim();
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -250,7 +255,13 @@ jobs:
             async function reviewVerdict(n, pr, comments) {
               // Session ids of whoever wrote the PR, read from the PR text and commit messages.
               const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n, per_page: 100 });
-              const text = [pr.body || '', ...commits.map((c) => c.commit.message)].join('\n');
+              // Decision 0006 (Dec 13 update): also read the title, the branch name and the commit author and committer
+              // names, so an author id placed there cannot hide from the comparison.
+              const text = [
+                pr.body || '', pr.title || '', (pr.head && pr.head.ref) || '',
+                ...commits.map((c) => c.commit.message),
+                ...commits.flatMap((c) => [c.commit.author && c.commit.author.name, c.commit.committer && c.commit.committer.name]),
+              ].filter(Boolean).join('\n');
               const authorIds = [...new Set(text.match(/(session|cmsg|rv)_[0-9A-Za-z]+/g) || [])].map((x) => x.toLowerCase());
               // A PR that names no author session at all cannot be checked for independence, so it fails closed.
               // A stray word like "session_id" does not count: it must be a full session id.
@@ -268,8 +279,10 @@ jobs:
                     const name = pass[1];
                     const lower = name.toLowerCase();
                     const reviewerIds = lower.match(REVIEWER_ID) || [];
+                    // The self review test stays loose (20 or more characters), so a cut-down copy of an author id is still caught.
+                    const looseIds = lower.match(LOOSE_ID) || [];
                     // Same session if the ids are equal, or one is a cut-down copy of the other.
-                    const sameAsAuthor = authorIds.some((id) => lower.includes(id) || reviewerIds.some((r) => r.startsWith(id) || id.startsWith(r)));
+                    const sameAsAuthor = authorIds.some((id) => lower.includes(id) || looseIds.some((r) => r.startsWith(id) || id.startsWith(r)));
                     if (sameAsAuthor) selfSeen = name;
                     else if (reviewerIds.length === 0) badName = name;
                     else state = { ok: true, name };
@@ -483,7 +496,7 @@ jobs:
               } else if (selfSeen) {
                 stop.push(`The only passing review at \`${sha}\` is by \`${clean(selfSeen)}\`, a name that matches the session that wrote this PR. A different session must review.`);
               } else if (badName) {
-                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no full reviewer id (\`session_\` plus at least 20 letters and digits, or \`rv_\` plus at least 20 hex digits that the reviewer made up). The reviewer must put such an id in the name.`);
+                stop.push(`The passing review at \`${sha}\` is by \`${clean(badName)}\`, which has no valid reviewer id (a full \`session_01...\` id of 24 characters after \`session_\`, or \`rv_\` plus at least 24 hex digits that the reviewer made up). The reviewer must put such an id in the name.`);
               } else {
                 wait.push(`No \`Review by <name>: pass at ${sha}. Findings: none open.\` comment yet. A review of an older commit does not count.`);
               }

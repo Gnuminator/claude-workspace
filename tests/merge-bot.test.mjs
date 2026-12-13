@@ -249,7 +249,7 @@ test('a reviewer name without a full session id is refused', async () => {
       comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }],
     }));
     assert.equal(s.merged.length, 0, name);
-    assert.match(s.posted[0], /no full reviewer id/, name);
+    assert.match(s.posted[0], /no valid reviewer id/, name);
   }
 });
 
@@ -883,7 +883,33 @@ test('a too short or non hex rv_ token is not a reviewer id', async () => {
   for (const name of ['reviewer rv_abc123', 'reviewer rv_zzzzzzzzzzzzzzzzzzzzzzzz']) {
     const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by ${name}: pass at ${SHA}. Findings: none open.` }] }));
     assert.equal(s.merged.length, 0, name);
-    assert.match(s.posted[0], /no full reviewer id/, name);
+    assert.match(s.posted[0], /no valid reviewer id/, name);
+  }
+});
+
+// Decision 0006 update (Dec 13): reviewer id shape, and author ids hidden in the title, branch or commit names.
+test('a made-up session id of the wrong length (the m365 PR 46 case) is refused', async () => {
+  const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by x session_01Rv46HybReviewThread: pass at ${SHA}. Findings: none open.` }] }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /no valid reviewer id/);
+});
+
+test('an rv_ token with fewer than 24 hex digits is refused', async () => {
+  const s = await exec(scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by x rv_ab12cd34ef56ab12cd34ef5: pass at ${SHA}. Findings: none open.` }] }));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /no valid reviewer id/);
+});
+
+test('a reviewer id found in the PR title, branch name or a commit author name is a self review', async () => {
+  for (const where of ['title', 'branch', 'author', 'committer']) {
+    const s = scenario({ comments: [{ id: 1, author_association: 'OWNER', body: `Review by reviewer ${RV}: pass at ${SHA}. Findings: none open.` }] });
+    if (where === 'title') s.pr.title = `Fix ${RV}`;
+    if (where === 'branch') s.pr.head.ref = `claude/${RV}`;
+    if (where === 'author') s.commits[0].commit.author = { name: RV };
+    if (where === 'committer') s.commits[0].commit.committer = { name: RV };
+    await exec(s);
+    assert.equal(s.merged.length, 0, where);
+    assert.match(s.posted[0], /matches the session that wrote this PR/, where);
   }
 });
 
