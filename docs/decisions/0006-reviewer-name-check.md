@@ -30,4 +30,8 @@ Honest label: this is a convention plus a name check, not independent review. An
 
 The live proof is in the comments of the PR that added this paragraph (claude-workspace PR 24): a pass named after the authoring session was refused by the live bot, and a pass named "reviewer 6" was refused as having no full session id. The same PR then shows the valid case live: a pass from a different real session, named `reviewer session_01SuueLQ6PTNjFNepUi9uxop`, was posted at 13:06:38Z at the final head sha and the bot merged at 13:06:57Z (merged_at 13:06:55Z). The limit stays: that pass was posted from the same GitHub login as the author's comments, so the live run shows the name check works, not that the reviewer was independent. The pin that makes the rule live in both repos is claude-workspace PR 23 and m365 PR 747.
 
-Revisit on: when a separate reviewer identity exists, or on 12 Dec 2026, whichever is first.
+## Update 13 Dec 2026
+
+The revisit came due. The weakness showed up on 11 Dec (m365 PR 46 merged on a made-up id). Decision 0013 tightens the id shape and widens the text searched for author ids. It does not give real proof; see that file for what can and cannot be checked. The real fix, a separate reviewer identity, is still not built.
+
+Revisit on: when a separate reviewer identity exists, or on 27 Dec 2026, whichever is first.
