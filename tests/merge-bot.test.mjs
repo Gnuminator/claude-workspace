@@ -65,6 +65,7 @@ async function exec(s) {
           const v = (s.contents || {})[`${p.ref}:${p.path}`];
           if (v === undefined) throw Object.assign(new Error('Not Found'), { status: 404 });
           if (v instanceof Error) throw v;
+          if (Array.isArray(v)) return { data: v }; // a folder listing
           return { data: { type: 'file', encoding: 'base64', content: Buffer.from(v, 'utf8').toString('base64') } };
         },
         // One commit on main, read alone. s.commitFiles maps a commit sha to its files; a page is 100 files.
@@ -74,6 +75,12 @@ async function exec(s) {
           return { data: { files: all.slice((p.page - 1) * 100, p.page * 100) } };
         },
         compareCommitsWithBasehead: async (p) => {
+          // Decision 0015: s.compare maps "old...new" in another repo to a status, or to an Error.
+          if (s.compare && p.owner === 'Org') {
+            const v = s.compare[p.basehead];
+            if (v === undefined || v instanceof Error) throw v || new Error('no such compare');
+            return { data: { status: v } };
+          }
           // Decision 0014: merges on main that no green main run covers yet, counted from the head of the latest green run.
           if (/^c{40}\.\.\.main$/.test(p.basehead)) {
             if (s.uncoveredFails) throw new Error(s.uncoveredFails);
@@ -980,6 +987,53 @@ test('pin rule: a new repo pin disguised as an edit or as a new file is refused'
   assert.ok(check({ filename: DIR + 'docs-aaaa.json', status: 'added' }, JSON.stringify(repoPin()), repoPin()), 'an existing pin shown as new');
 });
 
+// Decision 0015: a plain new snapshot pin of a listed repo that already has pins.
+const BC = (n) => String(n).repeat(40);
+const snapPin = (n, over = {}) => ({
+  schema: 'source-pin/1', type: 'source-pin', id: `base-${BC(n).slice(0, 8)}`, repo: 'Org/base', branch: 'main', commit: BC(n),
+  retrieved: '2026-12-14', status: 'live', lastSeenLive: '2026-12-14', pathScope: ['a', 'b'], licence: 'CC-BY-4.0', licenceCheck: 'read',
+  licenceUrl: `https://github.com/Org/base/blob/${BC(n)}/LICENSE`, attribution: { credit: 'c', sourceUrl: 'https://github.com/Org/base' }, storage: 's', notes: 'n', ...over,
+});
+const addedName = (n) => ({ filename: DIR + `base-${BC(n).slice(0, 8)}.json`, status: 'added' });
+const auto = (head, over = {}, pins = [snapPin(1)]) => pinProblem(DIR, addedName(head.commit[0]), null, JSON.stringify(head), { autoRepos: ['org/base'], pins, commitProblem: null, ...over });
+
+test('pin rule: a plain new snapshot of a listed repo is allowed, and fails closed without the list or the commit check', () => {
+  assert.equal(auto(snapPin(2)), null);
+  assert.equal(auto(snapPin(2, { notes: 'different text', storage: 'other', retrieved: '2026-12-15' })), null);
+  assert.match(pinProblem(DIR, addedName(2), null, JSON.stringify(snapPin(2))), /needs the owner/);
+  assert.match(auto(snapPin(2), { autoRepos: [] }), /needs the owner/);
+  assert.match(auto(snapPin(2), { autoRepos: ['Org/other'] }), /needs the owner/);
+  assert.match(auto(snapPin(2), { commitProblem: 'the commit is older' }), /older/);
+  assert.match(auto(snapPin(2), { commitProblem: undefined }), /not checked/);
+  assert.match(auto(snapPin(2), { pins: [] }), /no existing pin/);
+  assert.match(auto(snapPin(2), { pins: [snapPin(1, { repo: 'Org/else' })] }), /no existing pin/);
+});
+
+test('pin rule: a snapshot that widens or narrows pathScope, or changes any fixed field, is refused', () => {
+  assert.match(auto(snapPin(2, { pathScope: ['a', 'b', 'c'] })), /pathScope differs/);
+  assert.match(auto(snapPin(2, { pathScope: ['a'] })), /pathScope differs/);
+  assert.match(auto(snapPin(2, { pathScope: ['a', 'b', 'b'] })), /repeated/);
+  assert.match(auto(snapPin(2, { pathScope: ['a', '../b'] })), /plain relative/);
+  assert.match(auto(snapPin(2, { pathScope: ['a', 'b'] }), {}, [snapPin(1, { pathScope: ['a', 'b', 'z'] })]), /pathScope differs/);
+  assert.equal(auto(snapPin(2, { pathScope: ['a', 'b', 'z'] }), {}, [snapPin(1), snapPin(3, { pathScope: ['a', 'b', 'z'] })]), null, 'equals the union of all existing pins');
+  for (const over of [{ licence: 'MIT' }, { licenceCheck: 'assumption' }, { branch: 'dev' }, { attribution: { credit: 'x' } }, { status: 'gone' }, { extra: 1 }, { licenceUrl: 'https://evil.invalid/LICENSE' }, { pinKind: 'repo' }, { repo: 'Org/base2' }]) {
+    assert.ok(auto(snapPin(2, over)), JSON.stringify(over));
+  }
+});
+
+test('pin rule: a snapshot with a bad id, commit or date is refused', () => {
+  const ctx = { autoRepos: ['org/base'], pins: [snapPin(1)], commitProblem: null };
+  assert.match(pinProblem(DIR, { filename: DIR + 'base-12345678.json', status: 'added' }, null, JSON.stringify({ ...snapPin(2), id: 'base-12345678' }), ctx), /pin id is not/);
+  assert.match(pinProblem(DIR, { filename: DIR + 'base-22222222.json', status: 'added' }, null, JSON.stringify({ ...snapPin(2), commit: 'XYZ' }), ctx), /commit is not 40 hex/);
+  assert.ok(auto(snapPin(2, { retrieved: 'yesterday' })));
+  assert.ok(auto(snapPin(2, { notes: 'x'.repeat(6001) })));
+  assert.ok(auto(snapPin(2, { notes: 5 })));
+});
+
+test('pin rule: a modified or live-capture pin ignores the snapshot context', () => {
+  assert.match(pinProblem(DIR, { filename: DIR + 'base-11111111.json', status: 'modified' }, JSON.stringify(snapPin(1)), JSON.stringify(snapPin(1, { commit: BC(2) })), { autoRepos: ['org/base'], pins: [snapPin(1)], commitProblem: null }), /other than pathScope/);
+});
+
 test('pin rule: a deleted, renamed, copied or oddly named pin is refused', () => {
   assert.match(pinProblem(DIR, { filename: DIR + 'docs-aaaa.json', status: 'removed' }, JSON.stringify(repoPin()), null), /deleted/);
   assert.match(pinProblem(DIR, { filename: DIR + 'b.json', previous_filename: DIR + 'docs-aaaa.json', status: 'renamed' }, null, JSON.stringify(repoPin({ id: 'b' }))), /renamed/);
@@ -1036,6 +1090,45 @@ test('end to end: a pin PR with a changed commit, an unreadable file or no pin r
   assert.equal(s.merged.length, 0, 'a missing old file for an edit fails closed');
   s = await exec(scenario({ files: [{ filename: 'Content/KB/Pins/x.json', status: 'added' }], env: { MB_PIN_DIR: DIR } }));
   assert.equal(s.merged.length, 0, 'other letter case is still a pin change');
+});
+
+test('end to end (decision 0015): a new snapshot pin of a listed repo is merged only when the commit checks pass', async () => {
+  const old = snapPin(1);
+  const fresh = snapPin(2);
+  const f = DIR + `base-${BC(2).slice(0, 8)}.json`;
+  const oldFile = DIR + `base-${BC(1).slice(0, 8)}.json`;
+  const base = () => ({
+    files: [{ filename: f, status: 'added' }, { filename: 'NOTICE', status: 'modified' }],
+    contents: {
+      'main:content/kb/pins': [{ type: 'file', name: oldFile.slice(DIR.length), path: oldFile }],
+      [`main:${oldFile}`]: JSON.stringify(old),
+      [`${SHA}:${f}`]: JSON.stringify(fresh),
+    },
+    compare: { [`${BC(2)}...main`]: 'ahead', [`${BC(1)}...${BC(2)}`]: 'ahead' },
+    env: { MB_PIN_DIR: DIR, MB_AUTO_PIN_REPOS: 'Org/base' },
+  });
+  let s = await exec(scenario(base()));
+  assert.equal(s.merged.length, 1, s.posted.join(' | '));
+  // no list: owner
+  let o = base(); o.env = { MB_PIN_DIR: DIR };
+  s = await exec(scenario(o));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /needs the owner/);
+  // a commit that is not on the branch, older than an existing pin, or unreadable
+  o = base(); o.compare = { [`${BC(2)}...main`]: 'behind', [`${BC(1)}...${BC(2)}`]: 'ahead' };
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0); assert.match(s.posted[0], /not on the main branch/);
+  o = base(); o.compare = { [`${BC(2)}...main`]: 'ahead', [`${BC(1)}...${BC(2)}`]: 'behind' };
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0); assert.match(s.posted[0], /older than the existing pin/);
+  o = base(); o.compare = { [`${BC(2)}...main`]: 'diverged', [`${BC(1)}...${BC(2)}`]: 'ahead' };
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0);
+  o = base(); o.compare = {};
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0); assert.match(s.posted[0], /could not be checked/);
+  // a folder listing that cannot be read
+  o = base(); delete o.contents['main:content/kb/pins'];
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0);
+  // widened pathScope next to a good commit
+  o = base(); o.contents[`${SHA}:${f}`] = JSON.stringify(snapPin(2, { pathScope: ['a', 'b', 'new'] }));
+  s = await exec(scenario(o)); assert.equal(s.merged.length, 0); assert.match(s.posted[0], /pathScope differs/);
 });
 
 test('end to end: a rename out of the pin folder is refused', async () => {

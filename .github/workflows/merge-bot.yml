@@ -52,6 +52,10 @@ on:
         description: Folder of source pin files, with a trailing slash. Empty to skip. A PR that changes a file there is merged by the bot only when it passes the pin rule in this file (decision 0009), and otherwise needs the owner. Do not also list this folder in protected-paths, or the rule never runs
         type: string
         default: ''
+      auto-pin-repos:
+        description: One owner/repo per line. A NEW pin file for one of these repos goes through the bot when it is a plain new snapshot of a repo that already has pins (decision 0015), checked by code. Empty to skip, then every new repo pin needs the owner. Needs pin-dir
+        type: string
+        default: ''
       merge-method:
         description: merge, squash or rebase
         type: string
@@ -120,6 +124,7 @@ jobs:
           MB_PROTECTED_PATHS: ${{ inputs.protected-paths }}
           MB_PROTECTED_DELETE_PATHS: ${{ inputs.protected-delete-paths }}
           MB_PIN_DIR: ${{ inputs.pin-dir }}
+          MB_AUTO_PIN_REPOS: ${{ inputs.auto-pin-repos }}
           MB_MERGE_METHOD: ${{ inputs.merge-method }}
           MB_IGNORE_CHECKS: ${{ inputs.ignore-checks }}
           MB_INFORMATIONAL_CHECKS: ${{ inputs.informational-checks }}
@@ -221,7 +226,39 @@ jobs:
               }
               return null;
             }
-            function pinProblem(dir, file, baseText, headText) {
+            // Decision 0015. A NEW repo pin is allowed only for a repo the caller lists in auto-pin-repos, and only as a plain
+            // new snapshot of a repo that already has pins: every field except the snapshot fields equals an existing pin of the
+            // same repo, pathScope is exactly the union of the existing pins' pathScope (no widening, no removal), the licence
+            // address differs only by the commit, and the commit check the caller ran (exists, on the branch, newer than every
+            // existing pin) came back clean. ctx = { autoRepos, pins, commitProblem }. Fail closed on anything missing.
+            const SNAPSHOT_FIELDS = ['id', 'commit', 'retrieved', 'lastSeenLive', 'licenceUrl', 'notes', 'storage', 'pathScope'];
+            const fixedCanon = (o) => canon(Object.fromEntries(Object.entries(o).filter(([k]) => !SNAPSHOT_FIELDS.includes(k))));
+            const DAY = /^20[0-9]{2}-[01][0-9]-[0-3][0-9]$/;
+            function snapshotPinProblem(head, ctx) {
+              if (!ctx || !Array.isArray(ctx.autoRepos) || !Array.isArray(ctx.pins)) return 'a new repo pin (new repo, mirror or commit) needs the owner';
+              if (typeof head.repo !== 'string' || !ctx.autoRepos.some((r) => r.toLowerCase() === head.repo.toLowerCase())) return 'a new repo pin (new repo, mirror or commit) needs the owner';
+              if (head.schema !== 'source-pin/1' || head.type !== 'source-pin' || head.pinKind !== undefined) return 'a new snapshot pin must be a plain source-pin/1 without pinKind';
+              if (typeof head.commit !== 'string' || !/^[0-9a-f]{40}$/.test(head.commit)) return 'the commit is not 40 hex characters';
+              const repoName = head.repo.split('/')[1] || '';
+              if (head.id !== `${repoName}-${head.commit.slice(0, 8)}`) return 'the pin id is not the repo name plus the first 8 characters of the commit';
+              if (!DAY.test(String(head.retrieved)) || !DAY.test(String(head.lastSeenLive))) return 'retrieved or lastSeenLive is not a plain date';
+              if (typeof head.notes !== 'string' || typeof head.storage !== 'string' || head.notes.length > 6000 || head.storage.length > 2000) return 'notes or storage is missing or too long';
+              const same = ctx.pins.filter((p) => isObj(p) && typeof p.repo === 'string' && p.repo.toLowerCase() === head.repo.toLowerCase());
+              if (same.length === 0) return 'the repo has no existing pin, so this is a new repo and needs the owner';
+              const ref = same.find((p) => fixedCanon(p) === fixedCanon(head) && typeof p.licenceUrl === 'string' && typeof p.commit === 'string' && head.licenceUrl === p.licenceUrl.split(p.commit).join(head.commit));
+              if (!ref) return 'a field other than the snapshot fields differs from every existing pin of this repo (branch, licence, attribution and the licence address need the owner)';
+              if (!Array.isArray(head.pathScope) || head.pathScope.length === 0 || new Set(head.pathScope).size !== head.pathScope.length) return 'pathScope is missing, empty or has a repeated entry';
+              if (!head.pathScope.every(goodPath)) return 'pathScope has an entry that is not a plain relative path';
+              const union = new Set();
+              for (const p of same) {
+                if (!Array.isArray(p.pathScope)) return 'an existing pin has no usable pathScope';
+                p.pathScope.forEach((x) => union.add(x));
+              }
+              if (head.pathScope.length !== union.size || !head.pathScope.every((x) => union.has(x))) return 'pathScope differs from the existing pins of this repo (widening or removing it needs the owner)';
+              if (ctx.commitProblem !== null) return typeof ctx.commitProblem === 'string' ? ctx.commitProblem : 'the commit was not checked';
+              return null;
+            }
+            function pinProblem(dir, file, baseText, headText, ctx) {
               const name = file.filename;
               if (file.previous_filename && file.previous_filename !== name) return 'a pin is renamed';
               if (file.status === 'removed') return 'a pin is deleted';
@@ -232,7 +269,7 @@ jobs:
               if (head.id !== name.slice(dir.length, -'.json'.length)) return 'the pin id does not match its file name';
               if (file.status === 'added') {
                 if (baseText !== null) return 'a pin that already exists is shown as new';
-                if (head.pinKind !== 'live-capture') return 'a new repo pin (new repo, mirror or commit) needs the owner';
+                if (head.pinKind !== 'live-capture') return snapshotPinProblem(head, ctx);
                 const live = livePinProblem(head);
                 return live ? `new live-capture pin: ${live}` : null;
               }
@@ -483,13 +520,49 @@ jobs:
                   }
                 };
                 const lowDir = pinDir.toLowerCase();
+                const autoRepos = lines(process.env.MB_AUTO_PIN_REPOS).filter((x) => /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(x));
+                // Decision 0015: for a new snapshot pin of a listed repo, read the existing pins on the default branch and ask GitHub
+                // whether the new commit exists, is on the pin's branch, and is newer than (or equal to) every existing pin's commit.
+                // Any read error or surprise is a reason, never "allowed".
+                const snapshotCtx = async (head) => {
+                  const ctx = { autoRepos, pins: [], commitProblem: 'the commit was not checked' };
+                  if (!autoRepos.length || !isObj(head) || typeof head.repo !== 'string' || !autoRepos.some((r) => r.toLowerCase() === head.repo.toLowerCase())) return ctx;
+                  try {
+                    const dirPath = pinDir.replace(/\/+$/, '');
+                    const listing = await github.rest.repos.getContent({ owner, repo, path: dirPath, ref: defaultBranch });
+                    if (!Array.isArray(listing.data)) return ctx;
+                    const names = listing.data.filter((e) => e.type === 'file' && /\.json$/.test(e.name)).map((e) => e.path);
+                    if (names.length > 80) { ctx.commitProblem = 'too many existing pins to check'; return ctx; }
+                    for (const n of names) {
+                      const t = await readAt(n, defaultBranch);
+                      const p = parseObj(t);
+                      if (p && typeof p.repo === 'string' && p.repo.toLowerCase() === head.repo.toLowerCase()) ctx.pins.push(p);
+                    }
+                    const [pOwner, pRepo] = head.repo.split('/');
+                    if (typeof head.branch !== 'string' || !/^[A-Za-z0-9._\/-]{1,100}$/.test(head.branch) || typeof head.commit !== 'string' || !/^[0-9a-f]{40}$/.test(head.commit)) { ctx.commitProblem = 'the branch or commit is not plain'; return ctx; }
+                    if (ctx.pins.length === 0 || ctx.pins.length > 40) { ctx.commitProblem = 'no existing pin of this repo, or too many to compare'; return ctx; }
+                    // The new commit must sit on the branch: comparing it with the branch tip says "behind" or "identical".
+                    const onBranch = await github.rest.repos.compareCommitsWithBasehead({ owner: pOwner, repo: pRepo, basehead: `${head.commit}...${head.branch}` });
+                    if (!['ahead', 'identical'].includes(onBranch.data.status)) { ctx.commitProblem = `the commit is not on the ${clean(head.branch)} branch of ${clean(head.repo)}`; return ctx; }
+                    for (const p of ctx.pins) {
+                      if (typeof p.commit !== 'string' || !/^[0-9a-f]{40}$/.test(p.commit)) { ctx.commitProblem = 'an existing pin has no usable commit'; return ctx; }
+                      const rel = await github.rest.repos.compareCommitsWithBasehead({ owner: pOwner, repo: pRepo, basehead: `${p.commit}...${head.commit}` });
+                      if (!['ahead', 'identical'].includes(rel.data.status)) { ctx.commitProblem = `the commit is older than the existing pin ${clean(p.id)}`; return ctx; }
+                    }
+                    ctx.commitProblem = null;
+                  } catch (e) {
+                    ctx.commitProblem = `the commit could not be checked (${clean(e && e.message)})`;
+                  }
+                  return ctx;
+                };
                 for (const f of files) {
                   const touched = [f.filename, f.previous_filename].filter(Boolean);
                   if (!touched.some((x) => x.toLowerCase().startsWith(lowDir))) continue;
                   const baseText = f.status === 'added' || f.status === 'modified' ? await readAt(f.filename, defaultBranch) : null;
                   const headText = f.status === 'removed' ? null : await readAt(f.filename, sha);
-                  const why = pinProblem(pinDir, f, baseText, headText);
-                  if (why) stop.push(`It changes the pin file \`${clean(f.filename)}\` and ${why}. Only added paths on an existing pin and live-capture pins go through the bot, the owner merges this one by hand.`);
+                  const ctx = f.status === 'added' && baseText === null ? await snapshotCtx(parseObj(headText)) : undefined;
+                  const why = pinProblem(pinDir, f, baseText, headText, ctx);
+                  if (why) stop.push(`It changes the pin file \`${clean(f.filename)}\` and ${why}. Only added paths on an existing pin, plain new snapshots of a listed repo (decision 0015) and live-capture pins go through the bot, the owner merges this one by hand.`);
                 }
               }
 
