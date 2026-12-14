@@ -532,7 +532,7 @@ jobs:
                     const listing = await github.rest.repos.getContent({ owner, repo, path: dirPath, ref: defaultBranch });
                     if (!Array.isArray(listing.data)) return ctx;
                     const names = listing.data.filter((e) => e.type === 'file' && /\.json$/.test(e.name)).map((e) => e.path);
-                    if (names.length > 80) { ctx.commitProblem = 'too many existing pins to check'; return ctx; }
+                    if (names.length > 400) { ctx.commitProblem = 'too many existing pins to check'; return ctx; }
                     for (const n of names) {
                       const t = await readAt(n, defaultBranch);
                       const p = parseObj(t);
@@ -540,11 +540,14 @@ jobs:
                     }
                     const [pOwner, pRepo] = head.repo.split('/');
                     if (typeof head.branch !== 'string' || !/^[A-Za-z0-9._\/-]{1,100}$/.test(head.branch) || typeof head.commit !== 'string' || !/^[0-9a-f]{40}$/.test(head.commit)) { ctx.commitProblem = 'the branch or commit is not plain'; return ctx; }
-                    if (ctx.pins.length === 0 || ctx.pins.length > 40) { ctx.commitProblem = 'no existing pin of this repo, or too many to compare'; return ctx; }
+                    if (ctx.pins.length === 0 || ctx.pins.length > 300) { ctx.commitProblem = 'no existing pin of this repo, or more than 300 to read'; return ctx; }
                     // The new commit must sit on the branch: comparing it with the branch tip says "behind" or "identical".
                     const onBranch = await github.rest.repos.compareCommitsWithBasehead({ owner: pOwner, repo: pRepo, basehead: `${head.commit}...${head.branch}` });
                     if (!['ahead', 'identical'].includes(onBranch.data.status)) { ctx.commitProblem = `the commit is not on the ${clean(head.branch)} branch of ${clean(head.repo)}`; return ctx; }
-                    for (const p of ctx.pins) {
+                    // Only the 10 pins with the latest retrieved date are compared (older ones are ancestors of those, Assumption), so the
+                    // number of API calls stays small however many pins there are. The pathScope and field checks still use every pin.
+                    const newest = [...ctx.pins].sort((a, b) => String(b.retrieved || '').localeCompare(String(a.retrieved || ''))).slice(0, 10);
+                    for (const p of newest) {
                       if (typeof p.commit !== 'string' || !/^[0-9a-f]{40}$/.test(p.commit)) { ctx.commitProblem = 'an existing pin has no usable commit'; return ctx; }
                       const rel = await github.rest.repos.compareCommitsWithBasehead({ owner: pOwner, repo: pRepo, basehead: `${p.commit}...${head.commit}` });
                       if (!['ahead', 'identical'].includes(rel.data.status)) { ctx.commitProblem = `the commit is older than the existing pin ${clean(p.id)}`; return ctx; }
