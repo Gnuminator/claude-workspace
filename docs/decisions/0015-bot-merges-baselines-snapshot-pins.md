@@ -13,8 +13,9 @@ One new optional input, `auto-pin-repos` (one owner/repo per line). Left empty, 
 - the file is a plain `source-pin/1`, its repo is on the list and already has at least one pin on the default branch, and its id is the repo name plus the first 8 characters of its commit;
 - every field except `id`, `commit`, `retrieved`, `lastSeenLive`, `licenceUrl`, `notes`, `storage` and `pathScope` equals the same field of an existing pin of that repo (branch, status, licence, licenceCheck, attribution and any extra field), and `licenceUrl` differs only by the commit;
 - `pathScope` is exactly the union of the existing pins' `pathScope` for that repo: no widening, no removal;
-- the commit is on the pin's branch of that repo and is not older than any existing pin's commit (read from the GitHub API);
-- any read error, odd value or too many existing pins is a reason to refuse.
+- the commit is on the pin's branch of that repo and is not older than the commit of any of the 10 existing pins with the latest `retrieved` date (read from the GitHub API; older pins are assumed to be ancestors of those, Assumption). This keeps the API calls small however many pins there are;
+- every existing pin of the repo is still used for the field and `pathScope` checks;
+- any read error, odd value or more than 300 existing pins of the repo (or more than 400 files in the pin folder) is a reason to refuse. Raised from 40 on 14 Dec 2026, before it could bite at several snapshots a day.
 
 Still the owner's: widening or removing `pathScope` (for example adding purview or graph), a new repo, a changed licence or attribution, a changed branch, every edit to workflows or the bot.
 

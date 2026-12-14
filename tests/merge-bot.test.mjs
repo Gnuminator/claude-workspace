@@ -1131,6 +1131,27 @@ test('end to end (decision 0015): a new snapshot pin of a listed repo is merged 
   s = await exec(scenario(o)); assert.equal(s.merged.length, 0); assert.match(s.posted[0], /pathScope differs/);
 });
 
+test('end to end (decision 0015): many existing pins are read, only the 10 newest are compared, over 300 is refused', async () => {
+  const hex = (i) => i.toString(16).padStart(8, '0').repeat(5); // a different first 8 characters for every pin
+  const mk = (i) => snapPin(1, { id: `base-${hex(i).slice(0, 8)}`, commit: hex(i), licenceUrl: `https://github.com/Org/base/blob/${hex(i)}/LICENSE` });
+  const build = (count) => {
+    const pins = Array.from({ length: count }, (_, i) => mk(i + 1));
+    const contents = { 'main:content/kb/pins': pins.map((p) => ({ type: 'file', name: `${p.id}.json`, path: `${DIR}${p.id}.json` })) };
+    pins.forEach((p) => { contents[`main:${DIR}${p.id}.json`] = JSON.stringify(p); });
+    const fresh = snapPin(2);
+    const f = DIR + `${fresh.id}.json`;
+    contents[`${SHA}:${f}`] = JSON.stringify(fresh);
+    const compare = { [`${BC(2)}...main`]: 'ahead' };
+    pins.slice(0, 10).forEach((p) => { compare[`${p.commit}...${BC(2)}`] = 'ahead'; }); // the others are not in the map: a call would throw
+    return scenario({ files: [{ filename: f, status: 'added' }], contents, compare, env: { MB_PIN_DIR: DIR, MB_AUTO_PIN_REPOS: 'Org/base' } });
+  };
+  let s = await exec(build(60));
+  assert.equal(s.merged.length, 1, s.posted.join(' | '));
+  s = await exec(build(301));
+  assert.equal(s.merged.length, 0);
+  assert.match(s.posted[0], /more than 300/);
+});
+
 test('end to end: a rename out of the pin folder is refused', async () => {
   const s = await exec(scenario({ files: [{ filename: 'docs/x.json', previous_filename: DIR + 'docs-aaaa.json', status: 'renamed' }], env: { MB_PIN_DIR: DIR } }));
   assert.equal(s.merged.length, 0);
