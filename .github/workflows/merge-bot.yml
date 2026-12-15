@@ -672,6 +672,13 @@ jobs:
                 core.info(`#${n}: dry run, would post:\n${full}`);
                 return;
               }
+              // Status comments ("Not merged yet") are edited in place, so a PR that waits for a long time
+              // carries one comment that always shows the latest state, not one new comment per run.
+              const statusStart = `${MARK}\nNot merged yet`;
+              if (lastBot && lastBot.body.startsWith(statusStart) && full.startsWith(statusStart)) {
+                await github.rest.issues.updateComment({ owner, repo, comment_id: lastBot.id, body: full });
+                return;
+              }
               await github.rest.issues.createComment({ owner, repo, issue_number: n, body: full });
             }
 
